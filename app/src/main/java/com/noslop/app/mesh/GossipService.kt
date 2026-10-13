@@ -454,7 +454,11 @@ object GossipService {
 
         // 1. Do we have it?
         val mediaDir = File(transport?.repository?.context?.filesDir, "media")
-        if (File(mediaDir, mediaId).exists()) {
+        if (!com.noslop.app.util.MediaIds.isSafe(mediaId)) {
+            Logger.warn(TAG, "Relay: dropping request with unsafe media id from $senderId")
+            return
+        }
+        if (com.noslop.app.util.MediaIds.resolveInside(mediaDir, mediaId)?.exists() == true) {
             Logger.info(TAG, "Relay: We have media $mediaId. Responding to $senderId")
             scope.launch {
                 val isTargetTemp = peerDao?.getPeerByPublicKey(senderId)?.isTemporary == true

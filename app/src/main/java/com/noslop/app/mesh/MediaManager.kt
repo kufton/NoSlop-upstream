@@ -8,6 +8,7 @@ import android.util.Base64
 import com.noslop.app.data.NoSlopRepository
 import com.noslop.app.debug.Logger
 import com.noslop.app.util.Constants
+import com.noslop.app.util.MediaIds
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -92,10 +93,11 @@ object MediaManager {
             val entries = com.google.gson.Gson().fromJson(json, Array<PendingDownloadEntry>::class.java)
             var resumed = 0
             for (entry in entries) {
+                if (!MediaIds.isSafe(entry.metadata.id)) continue
                 if (activeDownloads.containsKey(entry.metadata.id)) continue
                 if (isMediaDownloaded(entry.metadata.id, entry.metadata.type)) continue
                 val mediaDir = getMediaDirectory(entry.metadata.type)
-                val partFile = File(mediaDir, "${entry.metadata.id}.part")
+                val partFile = MediaIds.resolveInside(mediaDir, "${entry.metadata.id}.part") ?: continue
                 if (partFile.exists() && partFile.length() > 0) {
                     Logger.info(TAG, "Auto-resuming download: ${entry.metadata.id} (${partFile.length()} bytes on disk)")
                     startDownload(entry.metadata, entry.peerOnion)
@@ -117,7 +119,8 @@ object MediaManager {
     ) {
         enum class Status { ACTIVE, RECOVERING, COMPLETED, ERROR }
 
-        val partFile = File(mediaDir, "${metadata.id}.part")
+        val partFile: File = MediaIds.resolveInside(mediaDir, "${metadata.id}.part")
+            ?: throw IllegalArgumentException("Unsafe media id")
         var totalBytes = metadata.size
         
         var contiguousBytes = 0L
@@ -339,6 +342,10 @@ object MediaManager {
     }
 
     suspend fun startDownload(metadata: MediaMetadata, rawPeerOnion: String?) {
+        if (!MediaIds.isSafe(metadata.id)) {
+            Logger.warn(TAG, "Refusing download with unsafe media id: ${metadata.id.take(64)}")
+            return
+        }
         val peerOnion = when {
             rawPeerOnion != null && rawPeerOnion.endsWith(".onion") -> rawPeerOnion
             metadata.originNode != null && metadata.originNode.endsWith(".onion") -> metadata.originNode
@@ -695,7 +702,8 @@ object MediaManager {
         val repo = repository ?: return
         try {
             val mediaDir = getMediaDirectory(dl.metadata.type)
-            val finalFile = File(mediaDir, dl.metadata.id)
+            val finalFile = MediaIds.resolveInside(mediaDir, dl.metadata.id)
+                ?: throw SecurityException("Unsafe media id from peer: ${dl.metadata.id.take(64)}")
             
             if (dl.partFile.exists()) {
                 dl.partFile.renameTo(finalFile)
@@ -781,6 +789,10 @@ object MediaManager {
 
     suspend fun handleMediaRequest(senderId: String, payload: MediaRequestPayload) {
         val repo = repository ?: return
+        if (!MediaIds.isSafe(payload.mediaId)) {
+            Logger.warn(TAG, "Dropping MEDIA_REQUEST with unsafe media id from $senderId")
+            return
+        }
         scope.launch {
             val targetOnion = repo.peerDao.getPeerByPublicKey(senderId)?.onionAddress
                 ?: payload.originOnion?.takeIf { it.endsWith(".onion") }
@@ -875,7 +887,7 @@ object MediaManager {
         )
         for (dirType in possibleDirs) {
             val baseDir = repo.context.getExternalFilesDir(dirType) ?: repo.context.filesDir
-            val candidate = File(File(baseDir, "NoSlop"), mediaId)
+            val candidate = MediaIds.resolveInside(File(baseDir, "NoSlop"), mediaId) ?: return null
             if (candidate.exists()) {
                 candidate.setLastModified(System.currentTimeMillis()) // Touch for LRU
                 return candidate
@@ -887,7 +899,7 @@ object MediaManager {
     fun getLocalFile(mediaId: String, type: String? = null): File? {
         val repo = repository ?: return null
         if (type != null) {
-            val primary = File(getMediaDirectory(type), mediaId)
+            val primary = MediaIds.resolveInside(getMediaDirectory(type), mediaId) ?: return null
             if (primary.exists()) {
                 primary.setLastModified(System.currentTimeMillis()) // Touch for LRU
                 return primary

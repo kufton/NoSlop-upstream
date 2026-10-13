@@ -271,3 +271,12 @@ Notes:
 10. Medium/Low items: slow-connection deadline, proxy port selection, CBC removal, pins.
 
 Could not verify (needs a device or the Hub/Worker side): exact `..` depth needed on external-storage layouts for 1.1; whether tor-android honours a `ControlSocket` in this torrc (the reason AUTO exists); whether the Cloudflare Worker accepts HMAC-only requests; Worker-side behaviour of the shipped secret; whether any UI lets a user choose a weak backup phrase.
+
+
+---
+## Status update (same day)
+
+**Finding 1 (remote file read via `media_id`): fixed on this branch.**
+`util/MediaIds.kt` now validates every media id (single plain path component, no separators/NUL/`.`/`..`, <=255 chars) and `resolveInside()` also checks the canonical path stays in the media dir (symlink-safe). Applied at every id-to-File sink: `findLocalFile`, `getLocalFile`, part-file creation/resume, `finishDownload` (previously an arbitrary file *write* via a peer-supplied `metadata.id`), `startDownload`, `handleMediaRequest`, and `GossipService.handleRelayRequest`.
+`MediaIdsTest` (4 tests) passes in isolation on a JVM. The edits to `MediaManager.kt`/`GossipService.kt` could not be compiled here (no Android SDK), so CI is their first compile.
+Not changed: `MEDIA_*` packets still bypass the trust firewall and rate limiter, and replies still go to the attacker-supplied `origin_onion`. That is a behaviour decision (relay for untrusted peers), not a bug fix.
