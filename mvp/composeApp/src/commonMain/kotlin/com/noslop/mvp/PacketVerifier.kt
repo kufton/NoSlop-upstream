@@ -22,7 +22,11 @@ fun verifyPacket(packet: NetworkPacket): Boolean {
         val sig = packet.signature ?: hs0.signature ?: return false
         val hs = if (hs0.targetUserId == null && packet.targetUserId != null) hs0.copy(targetUserId = NodeId.toAndroid(packet.targetUserId)) else hs0
         if (packet.type == "CONNECTION_REQUEST" && hs.requestNonce.isNullOrBlank()) return false
-        return anyVerifies(sig, hs.fromUserId, hs.canonicalV2())
+        // NOSLOP_SEC_F02_V1: the signature must cover the nonce that belongs to this packet type, as in the
+        // Android handler. Taking "whichever is present" let a relay turn a peer's signed CONNECTION_REQUEST
+        // into a USER_HANDSHAKE and attach an unsigned in_reply_to_nonce of its choosing.
+        val nonce = (if (packet.type == "USER_HANDSHAKE") hs.inReplyToNonce else hs.requestNonce) ?: ""
+        return anyVerifies(sig, hs.fromUserId, hs.canonicalV2(nonce))
     }
     packet.getReactionPayload()?.let { r ->
         return anyVerifies(r.signature, r.authorId,

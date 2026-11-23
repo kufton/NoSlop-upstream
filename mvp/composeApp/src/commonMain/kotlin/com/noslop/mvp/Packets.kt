@@ -371,11 +371,16 @@ data class PeerHandshakePayload(
     val version: Int = 1,
     val intro: String? = null,
 ) {
-    /** The v2 signed string (upstream `CryptoService.canonicalHandshakePayloadV2`). */
-    fun canonicalV2(): String {
+    /**
+     * The v2 signed string (upstream `CryptoService.canonicalHandshakePayloadV2`). [nonce] is the nonce
+     * the signature covers: `request_nonce` for a CONNECTION_REQUEST, `in_reply_to_nonce` for a
+     * USER_HANDSHAKE. A verifier passes the one that belongs to the packet type (see [verifyPacket]);
+     * the default suits a sender, whose payload carries only one of the two.
+     */
+    fun canonicalV2(nonce: String = requestNonce ?: inReplyToNonce ?: ""): String {
         val parts = mutableListOf<String?>(
             "noslop-hs-v2", fromUserId, fromUsername, fromHomeNode, fromEncryptionPublicKey ?: "",
-            targetUserId ?: "", requestNonce ?: inReplyToNonce ?: "", timestamp.toString(), authorAvatarB64, bio,
+            targetUserId ?: "", nonce, timestamp.toString(), authorAvatarB64, bio,
         )
         if (intro != null) parts.add(intro)
         return encodeForSigning(*parts.toTypedArray())

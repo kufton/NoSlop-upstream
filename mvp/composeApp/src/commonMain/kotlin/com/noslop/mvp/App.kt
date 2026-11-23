@@ -747,6 +747,8 @@ private class MeshUiState(private val scope: CoroutineScope) {
     val savedNodes = mutableStateListOf<MeshInvite>()      // persisted hubs, newest first (see SavedNodes)
     val contacts = mutableStateListOf<MeshContact>()       // DM contacts (in-memory for now)
     val dmLog = mutableStateListOf<DmEntry>()              // DM history this session, newest first
+    // NOSLOP_SEC_F01_V1: connection requests from people who are not contacts, waiting for Accept (session only).
+    val incomingRequests = mutableStateListOf<IncomingRequest>()
     // Reactions: aggregated counts keyed "postId|emoji", plus whether *I* reacted (for the toggle/highlight).
     val reactionCounts = mutableStateMapOf<String, Int>()
     val myReactions = mutableStateMapOf<String, Boolean>()
@@ -851,32 +853,58 @@ private class MeshUiState(private val scope: CoroutineScope) {
         client.onCommentReaction = { r -> scope.launch { applyCommentReaction(r.commentId, r.reactionType, r.authorId, r.action != "remove") } }
         client.onCommentVote = { v -> scope.launch { applyCommentVote(v.commentId, v.authorId, v.voteType, v.action != "remove") } }
         client.onChatReaction = { r -> scope.launch { applyChatReaction(r.messageId, r.reactionType, r.authorId, r.action != "remove") } }
-        // Incoming handshake: add/learn the peer as a contact; for a request, auto-accept (reply USER_HANDSHAKE).
+        // Incoming handshake. NOSLOP_SEC_F01_V1 / NOSLOP_SEC_F02_V1: only a handshake addressed to us is acted
+        // on, a USER_HANDSHAKE only when it answers a request we sent, and a stranger's request waits for
+        // the user. See [decideHandshake] for the rules and the reasons.
         client.onHandshake = { type, hs ->
             scope.launch {
-                val contact = MeshContact(
-                    handle = hs.fromUsername.ifBlank { hs.fromUserId.take(8) },
-                    nodeId = NodeId.androidToHex(hs.fromUserId),
-                    encPublicKeyX509B64 = hs.fromEncryptionPublicKey ?: "",
-                    onionAddress = hs.fromHomeNode.takeIf { it.isNotBlank() },
-                )
-                if (contact.encPublicKeyX509B64.isNotBlank() && contacts.none { it.nodeId == contact.nodeId }) {
-                    SavedContacts.add(contact); reloadContacts()
-                }
-                // v2 handshakes name the identity they are for; ignore ones addressed to someone else (the bridge
-                // fans every inbound packet out to all its leaves).
-                if (hs.targetUserId != null && hs.targetUserId != client.androidId) return@launch
-                // A USER_HANDSHAKE must answer OUR outstanding request (upstream D07: the nonce echo is the consent).
-                val stored = contacts.firstOrNull { it.nodeId == contact.nodeId }
-                if (type == "USER_HANDSHAKE" && stored?.pendingNonce != null && hs.inReplyToNonce != stored.pendingNonce) return@launch
-                // Either direction of a handshake means the peer is mutually linked — stop re-sending requests.
-                SavedContacts.markAccepted(contact.nodeId); reloadContacts()
-                if (type == "CONNECTION_REQUEST") {
-                    val theirNonce = hs.requestNonce ?: return@launch
-                    activeInvite?.host?.let { home -> client.sendUserHandshake(contact, home, theirNonce) }  // accept them back
-                    status = "🤝 ${contact.handle} connected — added to contacts"
-                } else {
-                    status = "🤝 ${contact.handle} accepted your request ✓"
+                val peerId = NodeId.toHex(hs.fromUserId)
+                val stored = SavedContacts.list().firstOrNull { it.nodeId == peerId }
+                val blocked = NodeId.toAndroid(hs.fromUserId) in blockedAuthors
+                when (val d = decideHandshake(type, hs, client.nodeId, stored, blocked, nowMillis())) {
+                    is HandshakeDecision.Drop ->
+                        com.noslop.mvp.debug.Logger.debug("HANDSHAKE", "ignored $type from ${peerId.take(12)}: ${d.reason}")
+                    is HandshakeDecision.AskUser -> {
+                        val request = IncomingRequest(
+                            MeshContact(
+                                handle = hs.fromUsername.take(40).ifBlank { peerId.take(8) },
+                                nodeId = peerId,
+                                encPublicKeyX509B64 = hs.fromEncryptionPublicKey ?: "",
+                                onionAddress = hs.fromHomeNode.takeIf { it.isNotBlank() },
+                            ),
+                            d.nonce,
+                        )
+                        // Probes repeat every few seconds: one row per sender, newest first, bounded.
+                        val isNew = incomingRequests.none { it.contact.nodeId == peerId }
+                        incomingRequests.removeAll { it.contact.nodeId == peerId }
+                        incomingRequests.add(0, request)
+                        while (incomingRequests.size > MAX_INCOMING_REQUESTS) incomingRequests.removeAt(incomingRequests.lastIndex)
+                        if (isNew) status = "${request.contact.handle} wants to connect — see DMs"
+                    }
+                    is HandshakeDecision.Accept -> {
+                        var contact = stored ?: return@launch
+                        when (d.keyAction) {
+                            HandshakeKeyAction.SET -> {
+                                contact = contact.copy(encPublicKeyX509B64 = hs.fromEncryptionPublicKey ?: "")
+                                SavedContacts.add(contact)
+                            }
+                            HandshakeKeyAction.KEEP_STORED ->
+                                com.noslop.mvp.debug.Logger.warn("HANDSHAKE", "kept the saved DM key for ${peerId.take(12)}: $type offered a different one")
+                            HandshakeKeyAction.NONE -> {}
+                        }
+                        // Either direction of a handshake means the peer is mutually linked — stop re-sending requests.
+                        SavedContacts.markAccepted(contact.nodeId); reloadContacts()
+                        if (selectedContact?.nodeId == contact.nodeId) selectedContact = contacts.firstOrNull { it.nodeId == contact.nodeId }
+                        d.replyNonce?.let { theirNonce ->
+                            activeInvite?.host?.let { home -> client.sendUserHandshake(contact, home, theirNonce) }  // accept them back
+                        }
+                        status = when {
+                            d.keyAction == HandshakeKeyAction.KEEP_STORED ->
+                                "⚠️ ${contact.handle} now uses a different encryption key — scan their code again to keep chatting"
+                            d.replyNonce != null -> "🤝 ${contact.handle} connected"
+                            else -> "🤝 ${contact.handle} accepted your request ✓"
+                        }
+                    }
                 }
             }
         }
@@ -1148,6 +1176,29 @@ private class MeshUiState(private val scope: CoroutineScope) {
         val renamed = contact.copy(handle = newName.trim().ifBlank { contact.handle })
         SavedContacts.add(renamed); reloadContacts()
         if (selectedContact?.nodeId == contact.nodeId) selectedContact = renamed
+    }
+
+    /**
+     * The user accepted a stranger's connection request (NOSLOP_SEC_F01_V1): save them as a contact and
+     * answer with a USER_HANDSHAKE echoing their nonce. If we are offline the contact is saved unaccepted,
+     * so our own request goes out on the next link and the two requests cross (mutual consent).
+     */
+    fun acceptIncomingRequest(request: IncomingRequest) {
+        incomingRequests.removeAll { it.contact.nodeId == request.contact.nodeId }
+        val home = activeInvite?.host?.takeIf { connected }
+        SavedContacts.add(request.contact); reloadContacts()
+        if (home == null) { status = "Added ${request.contact.handle} — will connect when online"; return }
+        scope.launch {
+            if (client.sendUserHandshake(request.contact, home, request.nonce)) {
+                SavedContacts.markAccepted(request.contact.nodeId); reloadContacts()
+                status = "🤝 ${request.contact.handle} connected — added to contacts"
+            } else status = "Can't sign handshake (identity key)"
+        }
+    }
+
+    /** The user dismissed a connection request. Nothing is sent; a later request from them is shown again. */
+    fun declineIncomingRequest(request: IncomingRequest) {
+        incomingRequests.removeAll { it.contact.nodeId == request.contact.nodeId }
     }
 
     fun removeContact(contact: MeshContact) {
@@ -1549,6 +1600,20 @@ private fun DmContactList(state: MeshUiState) {
                         Text("📋  Copy code")
                     }
                 }
+            }
+        }
+        items(state.incomingRequests) { r ->
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(SurfaceDark).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Avatar(r.contact.handle, online = false)
+                Column(Modifier.weight(1f)) {
+                    Text(r.contact.handle, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextLight, maxLines = 1)
+                    Text("Wants to connect · ${r.contact.nodeId.take(10)}…", fontSize = 12.sp, color = TextMuted, maxLines = 1)
+                }
+                Text("Accept", color = AccentGreen, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { state.acceptIncomingRequest(r) }.padding(8.dp))
+                Text("✕", color = TextMuted, modifier = Modifier.clickable { state.declineIncomingRequest(r) }.padding(8.dp))
             }
         }
         if (state.contacts.isEmpty()) item {
