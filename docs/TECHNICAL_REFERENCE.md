@@ -3915,6 +3915,64 @@ Tests: `MediaOwnershipAndChunkSecurityTest`.
 
 ---
 
+## 25. Security sweep 2026-11-23 (ported onto 0.8.2)
+
+### 25.30 Group authorisation (F-04, `NOSLOP_SEC_F04_V1`)
+The 2026-11-23 findings were written against 0.4.8. By 0.8.2 most of F-04 was already closed:
+`GROUP_UPDATE`, `GROUP_INVITE` and `GROUP_SYNC` are signed over a canonical encoding of every field
+(`canonicalGroupUpdatePayload` / `canonicalGroupInvitePayload` / `canonicalGroupSyncPayload`, which differ in
+field count, so an invite signature is not an update signature), a `GROUP_SYNC` for a stored group is checked
+against the stored admin and members and never replaces the admin key, an unknown group is refused unless the
+user accepted an invite, and admin changes are ordered by `revision` and `group_admin_sync_ts_<groupId>`.
+Two gaps were left and are closed in `HandshakePacketHandler` with no wire change:
+
+* **`GROUP_SYNC` before the invite is accepted.** With only a pending invite stored, the sync was checked
+  against the admin key named inside the same packet. Anyone who knew the group id could name themselves
+  admin, sign with their own key and have their member directory (X25519 keys and onion addresses for keys we
+  had no peer row for) written to the peer table. The authority is now the stored invite: the sync's admin
+  key must equal the invite's, and the signer must be that admin or a member listed in the invite.
+* **Member display names.** A non-admin signer of a `GROUP_UPDATE` or `GROUP_SYNC` could overwrite any entry
+  of `memberHandlesJson`, which is what the group thread shows for a sender who is not a contact.
+  `mergeGroupMemberHandles` lets a member set its own name and names for keys that have none; only the admin
+  renames others.
+
+Not changed (would need a wire change, or is by design): a first-contact `GROUP_INVITE` is verified against
+the admin or any member **listed in the invite itself**, so the named admin is not proven to have created the
+group (the notification names the verified signer, not the admin); member-signed updates (a leave, a member
+invite) do not advance `revision` and can be replayed until the admin next changes the group; and
+`syncMemberPeers` takes the X25519 key and onion address for a key with no peer row from whichever member's
+directory arrives first.
+
+Tests: `GroupAuthSecF04Test`.
+
+### 25.31 Group `DELETE_MESSAGE` scope (F-24b, `NOSLOP_SEC_F24_V1`)
+`DmPacketHandler.handleDeleteMessage` in group mode checked that the signer is the message author or the
+admin of the group named in `group_id`, but not that the message is in that group. The admin of any group the
+device is in could delete a message by id from another group or from a 1:1 thread. The handler now rejects the
+delete unless the message's thread key (`chatWithPeerPub`) is that group id. F-24e (invite member list and
+description outside the signature) was already fixed upstream by the canonical invite signature.
+
+Tests: `GroupAuthSecF04Test.groupAdmin_cannotDeleteAMessageOutsideItsGroup`.
+
+### 25.32 mvp: DM sender authentication (F-10, `NOSLOP_SEC_F10_V1`)
+`MeshClient.onMessage` decrypted with the X25519 key carried in the packet (`sender_enc_pub`) in preference
+to the stored contact's key and took the sender from `sender_node_id`, so anyone could seal a DM with their
+own key, name a saved contact and land the message in that contact's thread; the UI also saved unknown
+senders as contacts. DM v2 (00c5b804) binds the ids into the key and the AAD but did not help, because the
+key itself came from the attacker. `DmSenderPolicy.kt` (`resolveDmSender`, `openIncomingDm`) now:
+
+* decrypts a saved contact's DM with the **stored** key only and refuses a different key in the payload;
+* drops a sender with no saved contact (a caller may opt in through `MeshClient.onUnknownDm`, which only the
+  `runLeaf` test node does; the app does not, and `App.kt` no longer creates a contact from a DM);
+* uses the claimed sender, not the relaying hop, in the v2 key derivation and AAD and as the `DM_ACK`
+  target, which is the id the sender sealed with (a hub re-stamps `sender_id`).
+
+No wire change. The v1 fallback for 1:1 messages is kept as upstream has it; it also needs the stored key.
+
+Tests: `DmSenderPolicyTest` (commonTest).
+
+---
+
 ---
 
 **Related docs**: [WIRE_PROTOCOL_REFERENCE.md](WIRE_PROTOCOL_REFERENCE.md) for
