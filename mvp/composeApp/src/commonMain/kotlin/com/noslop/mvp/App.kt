@@ -830,12 +830,10 @@ private class MeshUiState(private val scope: CoroutineScope) {
         client.onDm = { fromNodeId, fromEncPub, text, messageId, replyTo ->
             scope.launch {
                 if (NodeId.toAndroid(fromNodeId) in blockedAuthors) return@launch   // blocked sender — drop
-                // Learn the sender as a contact (so the user can reply) if we don't have them yet — persisted.
-                if (contacts.none { it.nodeId == fromNodeId }) {
-                    val c = MeshContact("${fromNodeId.take(8)}…", fromNodeId, fromEncPub)
-                    SavedContacts.add(c); reloadContacts()
-                    if (selectedContact == null) selectedContact = c
-                }
+                // NOSLOP_SEC_F10_V1: MeshClient only calls onDm for a saved contact whose STORED key opened the
+                // message. A DM never creates a contact (a saved contact counts as the user's consent); a
+                // sender we have not saved is dropped in MeshClient, and this guard keeps it that way.
+                if (SavedContacts.list().none { it.nodeId == fromNodeId }) return@launch
                 val name = contacts.firstOrNull { it.nodeId == fromNodeId }?.handle ?: fromNodeId.take(8)
                 // Key the entry on the wire message id so a CHAT_REACTION (which references it) lines up.
                 if (dmLog.none { it.id == messageId }) {
