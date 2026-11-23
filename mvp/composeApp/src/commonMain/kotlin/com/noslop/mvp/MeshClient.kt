@@ -16,7 +16,11 @@ class MeshClient(
     scope: CoroutineScope,
 ) {
     val nodeId: String = identity.publicKeyHex
-    private val transport = SocketTransport(nodeId, scope)
+    // WHY requireLinkAuth = false on a leaf (NOSLOP_SEC_F08_V1, ADR-012): a hub or bridge built before the
+    // link handshake cannot prove its id, and refusing it would cut this leaf off from every hub that has
+    // not been updated yet. A current hub is still authenticated (both ends always run the handshake when
+    // both speak it); see [hubAuthenticated]. Flip to true once no pre-handshake hubs are left.
+    private val transport = SocketTransport(nodeId, scope, requireLinkAuth = false)
     val node = MeshNode(
         nodeId, transport,
         sink = object : MeshSink {
@@ -25,7 +29,8 @@ class MeshClient(
                 onPost?.invoke(post)
             }
             override suspend fun onMessage(packet: NetworkPacket, dm: EncryptedPayload) {
-                // Only DMs addressed to us (the hub forwards every MESSAGE to all links). The hub never decrypts.
+                // Only DMs addressed to us (a current hub sends a MESSAGE to its target's link only, an older
+                // one still floods it to every link). The hub never decrypts.
                 if (packet.targetUserId != nodeId) return
                 // --- NOSLOP_SEC_F10_V1 --- The claimed sender (our DMs carry senderNodeId because the hub
                 // re-stamps packet.senderId; Android's use senderId, which the bridge only re-encodes) is
@@ -209,6 +214,9 @@ class MeshClient(
     fun contactCard(): MeshContact = MeshContact(identity.handle, nodeId, DmKeys.publicKeyX509B64())
 
     val linkCount: Int get() = transport.links.size
+
+    /** True when every current link's peer proved its node id in the [LinkHandshake] (false with no link). */
+    val hubAuthenticated: Boolean get() = transport.links.let { l -> l.isNotEmpty() && l.all { transport.isAuthenticated(it) } }
 
     /**
      * Dial a HUB. With [proxy] set, tunnels through a SOCKS5 proxy — pass Tor's SOCKS port and an `.onion`

@@ -1217,6 +1217,45 @@ and are not duplicated in this document:
 - §11–14 (background work, build configuration, future HUB architecture,
   known discrepancies).
 
+## 9. mvp link preamble (hub, bridge and leaf links only)
+
+This section is about the TCP links between `mvp/` nodes. It is **not** part of the
+packet protocol above, and Android nodes neither send nor receive it: an Android
+`MeshTransport` connection starts with a packet line.
+
+A link between two mvp nodes starts with a short text preamble, one line each
+(ADR-012, `NOSLOP_SEC_F08_V1`):
+
+```
+A -> B   <A node id>                                  64 lowercase hex chars
+A -> B   NOSLOP_LINK_V1 CHALLENGE <A nonce>           64 lowercase hex chars
+B -> A   <B node id>
+B -> A   NOSLOP_LINK_V1 CHALLENGE <B nonce>
+A -> B   NOSLOP_LINK_V1 PROOF <base64 signature>
+B -> A   NOSLOP_LINK_V1 PROOF <base64 signature>
+```
+
+| Line | Meaning |
+|---|---|
+| `<node id>` | The sender's node id: the raw 32-byte Ed25519 identity key in hex. Unchanged from before the handshake existed |
+| `NOSLOP_LINK_V1 CHALLENGE <nonce>` | "Prove you hold that id's key." 32 random bytes in hex |
+| `NOSLOP_LINK_V1 PROOF <sig>` | Ed25519 signature by the sender's identity key over `encodeForSigning("noslop-link-v1", <peer's nonce>, <own node id>, <peer's node id>)` |
+| `NOSLOP_LINK_V1 DECLINE` | The sender has no identity key to sign with |
+| empty line | Keep-alive, sent every 20 s. Readers skip empty lines |
+
+After the preamble the link carries packet lines as described in §1.
+
+Receiver rules:
+
+- A hub or bridge registers a link only after a valid `PROOF`. Until then it reads at
+  most 512 bytes per line, drops anything that is not a preamble line, and closes the
+  connection after 30 s.
+- A line that starts with `NOSLOP_LINK_V1` is never parsed as a packet. A node sends at
+  most one `PROOF` per connection.
+- A node built before the handshake reads the id line and skips the other preamble
+  lines, because they are not JSON. A leaf accepts such a hub, unauthenticated. A hub or
+  bridge accepts such a leaf only when started with `NOSLOP_ALLOW_LEGACY_LINKS=1`.
+
 ---
 
 **Related docs**: [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md) for

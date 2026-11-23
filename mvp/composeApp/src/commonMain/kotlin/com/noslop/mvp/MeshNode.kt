@@ -75,7 +75,11 @@ class MeshNode(
     suspend fun broadcast(packet: NetworkPacket) {
         val signed = stamp(packet)
         firewall.remember(signed)
-        transport.links.forEach { transport.send(it, signed) }
+        val links = transport.links
+        // A leaf's only link is its hub, so this still goes "to the hub"; a node directly linked to the
+        // recipient sends there and nowhere else (NOSLOP_SEC_F08_V1).
+        val direct = directedTarget(signed)?.let { t -> links.filter { sameNode(it, t) } }?.takeIf { it.isNotEmpty() }
+        (direct ?: links).forEach { transport.send(it, signed) }
     }
 
     /** Envelope-sign a packet this node is the sender of; anyone else's packet keeps its own envelope. */
@@ -111,9 +115,28 @@ class MeshNode(
         val nextHops = (packet.hops ?: maxHops) - 1
         if (nextHops <= 0) return                                // TTL exhausted — stop relaying
         val fwd = stamp(packet.copy(hops = nextHops, senderId = nodeId))   // re-stamped sender ⇒ our envelope
-        transport.links.filter { it != fromLink }.forEach { transport.send(it, fwd) }
+        val others = transport.links.filter { it != fromLink }
+        // NOSLOP_SEC_F08_V1: a directed packet goes to its target's link only. Flooding it handed every
+        // connected node the DM ciphertext plus who is talking to whom. WHY drop when the target is not
+        // linked (instead of falling back to a flood): the mvp topology is a star, so a recipient that is
+        // not on this hub is not reachable through any other link of it and a flood only leaks.
+        val target = directedTarget(packet)
+        val recipients = if (target == null) others else others.filter { sameNode(it, target) }
+        recipients.forEach { transport.send(it, fwd) }
     }
 }
+
+/**
+ * The node a packet must be delivered to exclusively, or null when it is gossip to flood. Only the DM
+ * types, `MESSAGE` and its `DM_ACK`, are directed, and only with a `target_user_id`; every other type keeps
+ * flooding, since posts, reactions and handshakes are meant to converge on all peers. (`NOSLOP_SEC_F08_V1`)
+ */
+fun directedTarget(packet: NetworkPacket): String? =
+    if (packet.type == "MESSAGE" || packet.type == "DM_ACK") packet.targetUserId?.takeIf { it.isNotBlank() } else null
+
+/** True when two ids name the same node, whichever of the hex (mvp) or base64 (Android) form each is in. */
+fun sameNode(a: String, b: String): Boolean =
+    a == b || NodeId.toHex(a).let { NodeId.isHexId(it) && it == NodeId.toHex(b) }
 
 /** Build a signed-or-unsigned POST [NetworkPacket] carrying [post]. */
 fun postPacket(senderId: String, post: PostPayload, hops: Int = 6, signature: String? = null): NetworkPacket =
