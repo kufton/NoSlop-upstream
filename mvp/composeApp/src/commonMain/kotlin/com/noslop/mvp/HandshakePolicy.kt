@@ -119,12 +119,4 @@ private fun keyAction(stored: MeshContact, offered: String?): HandshakeKeyAction
     else -> HandshakeKeyAction.KEEP_STORED
 }
 
-/**
- * True when two X25519 public keys are the same key, whichever of the two encodings (raw 32 bytes or
- * X.509-wrapped, both base64) each one uses. Falls back to string equality for anything unparseable.
- */
-fun sameEncKey(a: String, b: String): Boolean {
-    val na = DmKeys.normalizePeerPublicX509B64(a) ?: a
-    val nb = DmKeys.normalizePeerPublicX509B64(b) ?: b
-    return na == nb
-}
+// sameEncKey lives in DmSenderPolicy.kt.
