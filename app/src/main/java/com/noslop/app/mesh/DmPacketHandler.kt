@@ -396,6 +396,14 @@ class DmPacketHandler(
             val msg = messageDao.getMessageById(deletePay.messageId)
             if (msg == null) return true // Already deleted
 
+            // --- NOSLOP_SEC_F24_V1 --- The group named in the packet only grants authority over messages
+            // in THAT group's thread (group threads are keyed on the group id). Without this the admin of
+            // any group we are in could delete a message by id from another group or from a 1:1 thread.
+            if (msg.chatWithPeerPub != groupId) {
+                Logger.warn(TAG, "Rejected DELETE_MESSAGE ${deletePay.messageId}: message is not in group $groupId")
+                return false
+            }
+
             val isOwnMessage = deletePay.authorId == msg.senderPub
             if (!isOwnMessage && !isAdmin) {
                 Logger.warn(TAG, "Rejected DELETE_MESSAGE ${deletePay.messageId}: not author or admin")

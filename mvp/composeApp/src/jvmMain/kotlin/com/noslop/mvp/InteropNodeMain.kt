@@ -32,6 +32,8 @@ fun main() = runBlocking {
     val bridgeOnion = "latzrm6zdbeph5pl2morw5jcgyqmur6t7uxdmoqg3vrvg2hehb7e4oid.onion"
 
     client.onDm = { from, _, text, _, _ -> println("\n[desktop] 📩 DM FROM GABOR (${from.take(12)}…): \"$text\"\n") }
+    // NOSLOP_SEC_F10_V1: a DM is only opened with the key stored for its sender, and this node's one contact is Gabor.
+    client.resolveEncPub = { id -> gabor.encPublicKeyX509B64.takeIf { id == gabor.nodeId } }
 
     client.connect("127.0.0.1", 9876, null)
     println("[desktop] connected to bridge as ${identity.handle} — node ${client.nodeId.take(16)}…")

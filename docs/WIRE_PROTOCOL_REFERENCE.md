@@ -780,6 +780,15 @@ Before, the answer was stamped with the state revision, and because
 member-initiated changes (leaves, member invites) never advance the revision,
 a member that missed one could never catch up through `GROUP_QUERY`.
 
+**Signer rules (`NOSLOP_SEC_F04_V1`, 2026-11-23; no format change).** For a
+stored group the signer must be the stored admin or a stored member. For a
+group with only a pending invite, the record's admin key must equal the
+invite's and the signer must be that admin or a member listed in the invite;
+before, the signature was checked against the admin key named in the same
+packet. A non-admin signer of a `GROUP_SYNC` or `GROUP_UPDATE` may set its own
+entry in the member handles and entries that have no name yet; only the admin
+renames other members.
+
 ### EDIT_COMMENT
 **Type:** `EDIT_COMMENT` · class `EditCommentPayload`
 
@@ -898,6 +907,9 @@ the message is deleted via `deleteMessageByIdAndSender`.
 that `authorId` is either the message's `senderPub` (author deleting own
 message) or the group's `adminPublicKeyB64` (admin purging any message).
 The message is deleted via `deleteMessageById` (no sender constraint).
+The message must be in that group's thread (`chatWithPeerPub == group_id`,
+`NOSLOP_SEC_F24_V1`, 2026-11-23); a delete naming a group the message is not
+in is rejected. No format change.
 
 ### GROUP_MESSAGE
 **Type:** `GROUP_MESSAGE` · class `GroupMessagePayload`

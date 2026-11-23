@@ -1123,8 +1123,9 @@ class HandshakePacketHandler(
         currentMembers.removeAll(bannedSet)
         val updatedTitle = update.title ?: existing.title
 
-        val handlesMap = existing.getMemberHandles().toMutableMap()
-        update.memberHandles?.let { handlesMap.putAll(it) }
+        // --- NOSLOP_SEC_F04_V1 --- a member may name itself and keys that have no name yet; only the
+        // admin may rename someone else (see mergeGroupMemberHandles).
+        val handlesMap = mergeGroupMemberHandles(existing.getMemberHandles(), update.memberHandles, signer, isAdmin)
 
         val allowInvites = if (isAdmin && update.allowMemberInvites != null) update.allowMemberInvites else existing.allowMemberInvites
         val allowSelfRemove = if (isAdmin && update.allowMemberSelfRemove != null) update.allowMemberSelfRemove else existing.allowMemberSelfRemove
@@ -1274,6 +1275,15 @@ class HandshakePacketHandler(
         return true
     }
 
+    /** The invite the user has been shown for [groupId] and has not answered yet, or null. */
+    private suspend fun pendingGroupInvite(groupId: String): GroupInvitePayload? {
+        val stored = db.appSettingDao().getSetting("pending_group_invite_$groupId")?.takeIf { it.isNotBlank() } ?: return null
+        return try {
+            com.noslop.app.util.Json.gson.fromJson(stored, GroupInvitePayload::class.java)
+                ?.takeIf { it.groupId == groupId && !it.adminPublicKeyB64.isNullOrBlank() && it.members != null }
+        } catch (e: Exception) { null }
+    }
+
     suspend fun handleGroupSync(packet: NetworkPacket): Boolean {
         val sync = packet.getGroupSyncPayload() ?: return false
         val group = try {
@@ -1289,17 +1299,29 @@ class HandshakePacketHandler(
         val pipePayload = "${group.groupId}|${sync.groupChatJson}|${sync.timestamp}"
         val existing = db.groupChatDao().getGroupChatById(group.groupId)
 
+        // --- NOSLOP_SEC_F04_V1 --- For a group we only hold a pending invite for, the authority is the
+        // invite the user was shown (its signature was checked when it arrived), not the record inside
+        // this packet. The sync used to be checked against the admin key named in its own payload, so
+        // anyone who knew the group id could name themselves admin, sign with their own key and have
+        // their member directory (keys and onion addresses) written to our peer table.
+        val pendingInvite = if (existing == null) pendingGroupInvite(group.groupId) else null
+        if (pendingInvite != null && pendingInvite.adminPublicKeyB64 != group.adminPublicKeyB64) {
+            Logger.warn(TAG, "Rejected GROUP_SYNC ${group.groupId}: admin key does not match the pending invite")
+            return false
+        }
         val allowedSigners = if (existing != null) {
             val existingMembers = parseMembers(existing.membersJson)
             (listOf(existing.adminPublicKeyB64) + existingMembers).distinct()
+        } else if (pendingInvite != null) {
+            (listOf(pendingInvite.adminPublicKeyB64) + pendingInvite.members).distinct()
         } else {
             listOf(group.adminPublicKeyB64)
         }
-        val isValid = allowedSigners.any { cand ->
-            CryptoService.verify(encCanonical, sync.signature, cand) ||
-            (sync.memberDetails.isNullOrEmpty() && (CryptoService.verify(encLegacy, sync.signature, cand) || CryptoService.verify(pipePayload, sync.signature, cand)))
+        val signer = allowedSigners.firstOrNull { cand ->
+            cand.isNotBlank() && (CryptoService.verify(encCanonical, sync.signature, cand) ||
+            (sync.memberDetails.isNullOrEmpty() && (CryptoService.verify(encLegacy, sync.signature, cand) || CryptoService.verify(pipePayload, sync.signature, cand))))
         }
-        if (!isValid) {
+        if (signer == null) {
             Logger.warn(TAG, "Rejected GROUP_SYNC ${group.groupId}: signature verification failed against stored authority")
             return false
         }
@@ -1347,7 +1369,7 @@ class HandshakePacketHandler(
 
         if (existing == null) {
             val isMyGroup = group.adminPublicKeyB64 == myKeys?.publicKeyB64 || (burnable != null && group.adminPublicKeyB64 == burnable.publicKeyB64)
-            val hasPendingInvite = db.appSettingDao().getSetting("pending_group_invite_${group.groupId}") != null
+            val hasPendingInvite = pendingInvite != null
             if (isMyGroup) {
                 syncMemberPeers(sync.memberDetails)
                 // R3: the stored revision is the state's own (signed) revision; the sync stamp is the
@@ -1380,8 +1402,8 @@ class HandshakePacketHandler(
             existingMembers
         }
 
-        val mergedHandles = existing.getMemberHandles().toMutableMap()
-        group.getMemberHandles().forEach { (k, v) -> mergedHandles[k] = v }
+        // --- NOSLOP_SEC_F04_V1 --- a member's copy may not rename other members (see mergeGroupMemberHandles).
+        val mergedHandles = mergeGroupMemberHandles(existing.getMemberHandles(), group.getMemberHandles(), signer, signerIsAdmin)
 
         val mergedGroup = if (signerIsAdmin) {
             existing.copy(
@@ -1410,6 +1432,26 @@ class HandshakePacketHandler(
         Logger.info(TAG, "Synced and merged group chat '${mergedGroup.title}' (${group.groupId}) via GROUP_SYNC (members: ${mergedMembers.size})")
         return true
     }
+}
+
+/**
+ * --- NOSLOP_SEC_F04_V1 --- Merge member display names from a GROUP_UPDATE or GROUP_SYNC into the stored
+ * map. The admin's names replace ours. Any other member may set its own name and names for keys that have
+ * none yet (the members it just added); it may not rename anyone else. These names are what the group
+ * thread shows next to a message when the sender is not a contact, so a member that could rewrite them
+ * could make its messages, or anyone's, appear under another member's name.
+ */
+internal fun mergeGroupMemberHandles(
+    existing: Map<String, String>,
+    incoming: Map<String, String>?,
+    signer: String?,
+    signerIsAdmin: Boolean
+): Map<String, String> {
+    val merged = existing.toMutableMap()
+    incoming?.forEach { (pub, handle) ->
+        if (signerIsAdmin || pub == signer || merged[pub].isNullOrBlank()) merged[pub] = handle
+    }
+    return merged
 }
 
 /**

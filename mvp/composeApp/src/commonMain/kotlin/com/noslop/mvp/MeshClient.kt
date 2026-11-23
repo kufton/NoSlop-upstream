@@ -25,26 +25,30 @@ class MeshClient(
                 onPost?.invoke(post)
             }
             override suspend fun onMessage(packet: NetworkPacket, dm: EncryptedPayload) {
-                // Only DMs addressed to us (the hub forwards every MESSAGE to all links). Decrypt with the
-                // sender's enc-pubkey (carried in the payload) + our DM private key. The hub never does this.
+                // Only DMs addressed to us (the hub forwards every MESSAGE to all links). The hub never decrypts.
                 if (packet.targetUserId != nodeId) return
-                // Our DMs carry the sender's enc-key in the payload; Android's don't, so fall back to the
-                // sender's stored contact (resolved by the UI). packet.senderId is already hex on our side.
-                val senderPub = dm.senderEncPublicKey ?: resolveEncPub?.invoke(packet.senderId) ?: return
-                // DM v2 first (directional key + AAD over sender, recipient, id, group, timestamp), as upstream
-                // receivers do; v1 only as a fallback for 1:1 messages from older builds.
-                val ts = dm.timestamp ?: nowMillis()
-                val plainV2 = decryptDmV2(dm.ciphertext, dm.nonce, senderPub, DmKeys.privateKeyPkcs8B64(),
-                    senderEdPub = packet.senderId, recipientEdPub = nodeId, msgId = dm.id, groupId = dm.groupId, timestamp = ts)
-                val plain = plainV2
-                    ?: (if (dm.groupId == null) decryptDM(dm.ciphertext, dm.nonce, senderPub, DmKeys.privateKeyPkcs8B64()) else null)
-                    ?: return
-                if (dm.groupId == null) sendDmAck(dm.id, packet.senderId, senderPub)
-                val content = unwrapDmContent(plain)   // Android wraps as {"content":…,"replyTo":…}; unwrap (raw fallback)
-                // Reply must go to the ORIGINAL sender (our DMs carry senderNodeId; Android's use senderId,
-                // which the bridge does NOT re-stamp — only re-encodes — so it's the true sender).
-                // dm.id is the wire message id (Android keys its ChatMessage on it) — pass it so chat reactions correlate.
-                onDm?.invoke(dm.senderNodeId ?: packet.senderId, senderPub, content.text, dm.id, content.replyTo)
+                // --- NOSLOP_SEC_F10_V1 --- The claimed sender (our DMs carry senderNodeId because the hub
+                // re-stamps packet.senderId; Android's use senderId, which the bridge only re-encodes) is
+                // unauthenticated, and so is the key in the payload. For a saved contact the STORED key is
+                // the only one we decrypt with, and a different payload key is refused; a sender with no
+                // saved contact is dropped unless the caller opted in via onUnknownDm. See [openIncomingDm].
+                val unknownHandler = onUnknownDm
+                val opened = openIncomingDm(
+                    packetSenderId = packet.senderId, myNodeId = nodeId, dm = dm,
+                    myEncPrivPkcs8B64 = DmKeys.privateKeyPkcs8B64(), now = nowMillis(),
+                    allowUnknown = unknownHandler != null,
+                ) { id -> resolveEncPub?.invoke(id) }
+                when (opened) {
+                    is DmOpenResult.Refused -> onDmRejected?.invoke(opened.senderNodeId, opened.reason)
+                    is DmOpenResult.Opened -> {
+                        // The ACK and any reply go to the ORIGINAL sender, not to the hop that relayed it.
+                        if (dm.groupId == null) sendDmAck(dm.id, opened.senderNodeId, opened.senderEncPub)
+                        val content = unwrapDmContent(opened.plaintext)   // Android wraps as {"content":…,"replyTo":…}; unwrap (raw fallback)
+                        // dm.id is the wire message id (Android keys its ChatMessage on it) — pass it so chat reactions correlate.
+                        val deliver = if (opened.fromContact) onDm else unknownHandler
+                        deliver?.invoke(opened.senderNodeId, opened.senderEncPub, content.text, dm.id, content.replyTo)
+                    }
+                }
             }
             override suspend fun onHandshake(packet: NetworkPacket, hs: PeerHandshakePayload) {
                 // NOSLOP_SEC_F02_V1: hand on the target the signature was checked against. verifyPacket fills
@@ -149,7 +153,21 @@ class MeshClient(
      *  the message this one replies to (Android's `replyTo` envelope field), or null. */
     var onDm: ((fromNodeId: String, fromEncPub: String, text: String, messageId: String, replyTo: String?) -> Unit)? = null
 
-    /** Resolve a sender's X25519 enc-pubkey from a stored contact (for Android DMs lacking it in-payload). */
+    /**
+     * Called for a decrypted DM whose claimed sender has NO stored contact (same arguments as [onDm]). The
+     * node id is unauthenticated here, so a handler must not show the message as coming from a contact.
+     * Null (the default) drops such messages without decrypting them. `NOSLOP_SEC_F10_V1`.
+     */
+    var onUnknownDm: ((claimedNodeId: String, encPub: String, text: String, messageId: String, replyTo: String?) -> Unit)? = null
+
+    /** Called when a DM is refused: no saved contact, a key that differs from the stored one, or no decrypt. */
+    var onDmRejected: ((claimedNodeId: String, reason: String) -> Unit)? = null
+
+    /**
+     * Resolve a sender's X25519 enc-pubkey from a stored contact, by node id in hex form. For a saved
+     * contact this is the ONLY key an incoming DM is decrypted with (`NOSLOP_SEC_F10_V1`); it also covers
+     * Android DMs, which carry no key in the payload.
+     */
     var resolveEncPub: ((nodeId: String) -> String?)? = null
 
     /**
