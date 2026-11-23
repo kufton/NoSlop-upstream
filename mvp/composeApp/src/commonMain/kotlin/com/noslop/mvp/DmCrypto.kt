@@ -34,7 +34,7 @@ private fun dmKey(myPrivB64: String, theirPubB64: String): ByteArray? {
 @OptIn(ExperimentalEncodingApi::class)
 fun encryptDM(plaintext: String, theirEncPubB64: String, myEncPrivB64: String): Pair<String, String>? {
     if (!DmCrypto.isAvailable) return null
-    val key = dmKey(myEncPrivB64, theirEncPubB64) ?: return null
+    val key = runCatching { dmKey(myEncPrivB64, theirEncPubB64) }.getOrNull() ?: return null   // NOSLOP_SEC_F09_V1
     val nonce = DmCrypto.randomBytes(12)
     val ct = DmCrypto.chachaSeal(key, nonce, plaintext.encodeToByteArray(), ByteArray(0))
     return if (ct.isEmpty()) null else Base64.encode(ct) to Base64.encode(nonce)
@@ -42,12 +42,14 @@ fun encryptDM(plaintext: String, theirEncPubB64: String, myEncPrivB64: String): 
 
 /** Decrypt a peer's message. Returns the plaintext, or null on any failure (auth, wrong key, …). */
 @OptIn(ExperimentalEncodingApi::class)
-fun decryptDM(ciphertextB64: String, nonceB64: String, theirEncPubB64: String, myEncPrivB64: String): String? {
+fun decryptDM(ciphertextB64: String, nonceB64: String, theirEncPubB64: String, myEncPrivB64: String): String? = runCatching {
+    // NOSLOP_SEC_F09_V1: nonce, ciphertext and sender key come off the wire; undecodable base64 is a failed
+    // decryption (null), not an exception for the transport read loop.
     if (!DmCrypto.isAvailable) return null
     val key = dmKey(myEncPrivB64, theirEncPubB64) ?: return null
     val pt = DmCrypto.chachaOpen(key, Base64.decode(nonceB64), Base64.decode(ciphertextB64), ByteArray(0)) ?: return null
-    return pt.decodeToString()
-}
+    pt.decodeToString()
+}.getOrNull()
 
 /** AAD domain labels (upstream `CryptoService.DM_AAD_MESSAGE` / `DM_AAD_ACK`). */
 const val DM_AAD_MESSAGE = "noslop-dm-v2"

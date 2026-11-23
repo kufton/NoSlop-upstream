@@ -28,9 +28,10 @@ class SocketTransportTest {
     @Test
     fun postGossipsLeafToHubToLeaf_overRealTcp() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-        val hubT = SocketTransport("hub", scope)
-        val leafAT = SocketTransport("leafA", scope)
-        val leafBT = SocketTransport("leafB", scope)
+        val hubK = TestNodeKeys(); val aK = TestNodeKeys(); val bK = TestNodeKeys()   // real keys: links authenticate (ADR-012)
+        val hubT = SocketTransport(hubK.nodeId, scope, linkSigner = hubK.signer)
+        val leafAT = SocketTransport(aK.nodeId, scope, linkSigner = aK.signer)
+        val leafBT = SocketTransport(bK.nodeId, scope, linkSigner = bK.signer)
         val sinkB = RecordingSink()
         try {
             val port = hubT.listen("127.0.0.1", 0)

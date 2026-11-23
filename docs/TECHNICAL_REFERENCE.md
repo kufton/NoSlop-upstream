@@ -3926,3 +3926,97 @@ recent changes, [archived/PROJECT_STATUS_HISTORY.md](archived/PROJECT_STATUS_HIS
 for the older milestone log · [HUB_INTEGRATION_PLAN.md](archived/HUB_INTEGRATION_PLAN.md) for §13's planned
 HUB-client transition in full detail.
 
+
+---
+
+## 25. Security sweep 2026-11-23 (ported onto 0.8.2)
+
+Findings from the 2026-11-23 sweep that still applied to this code base. Tags are
+`NOSLOP_SEC_F<NN>_V1`; grep the tag to find the code.
+
+### 25.20 F-08: mvp hub and bridge links (`NOSLOP_SEC_F08_V1`)
+
+Applies to `mvp/` only (hub, bridge, leaves). The Android app's `MeshTransport` and
+the Android wire protocol are unchanged.
+
+**What was wrong.** A `SocketTransport` link was "identified" by a line of text: each
+end sent its node id and the other end believed it, then stored the connection under
+that id, replacing any connection already there. The packet envelope (§1.1 of the wire
+reference) does not cover this. It proves who signed a packet, not who is at the other
+end of the socket, and the hub re-signs what it relays.
+
+**Link handshake (ADR-012).** `LinkHandshake.kt`. After the unchanged id line each end
+sends `NOSLOP_LINK_V1 CHALLENGE <nonce>` and answers the other's challenge with
+`NOSLOP_LINK_V1 PROOF <sig>`, an Ed25519 signature by its identity key over
+`encodeForSigning("noslop-link-v1", peerNonce, ownNodeId, peerNodeId)`. The claimed id
+is the verification key. The lines are specified in WIRE_PROTOCOL_REFERENCE.md §9.
+
+* `SocketTransport(requireLinkAuth = true)` is the default and what `HubMain` and
+  `BridgeMain` use: a connection that has not proven its id is never registered, so it
+  receives nothing and nothing it sends is processed. It is closed at the handshake
+  deadline (30 s) and is held to a 512-byte frame cap until then.
+* `MeshClient` (the leaf) uses `requireLinkAuth = false`, so it can still join a hub
+  built before the handshake. Against a current hub it always completes the handshake;
+  `MeshClient.hubAuthenticated` reports the result.
+* **Compatibility.** The first line is still the bare node id, and the control lines
+  are not JSON, which an older node skips. A current leaf therefore links to an older
+  hub. An older leaf cannot link to a current hub or bridge unless the operator sets
+  `NOSLOP_ALLOW_LEGACY_LINKS=1`, which restores the old acceptance rule (and with it the
+  old exposure) for unproven leaves.
+* A handshake link id must be 64 lowercase hex characters. On the bridge any other
+  link id means "Android side", so a dialing leaf can no longer claim one.
+* **Taking over an id.** Only a newcomer that proved the id replaces an existing link
+  with that id (the same key holder reconnecting). An unproven newcomer is refused.
+
+**Directed delivery.** `MeshNode.forward` and `broadcast` send a `MESSAGE` or `DM_ACK`
+that has a `target_user_id` to the link of that node only (`directedTarget`,
+`sameNode`), and drop it when the target is not linked. Everything else still floods.
+The bridge does the same towards leaves (`leafRecipients`); towards Android it sends a
+DM to the target alone when the target is a peer it knows, and otherwise fans out to its
+Android links as before, because the recipient may be reachable through the Android
+gossip mesh.
+
+**Bind address and Tor.** With an onion (`runHub --args="<port> tor"`, or a control
+port argument) the hub binds `127.0.0.1`, and the bridge always does. Both exit with an
+error if Tor or the onion registration fails. Before, they listened on `0.0.0.0` and
+the hub carried on as a plain-TCP hub with a LAN invite.
+
+**`DIAL_PEER` and the backlog** (`BridgeRouting.kt`). `DialRegistry` adds a peer only
+when the request comes over a proven leaf link, the address matches
+`^[a-z2-7]{56}\.onion$`, the port is 1 to 65535 and the id is an Android Ed25519 id. An
+existing entry is never overwritten and the registry holds at most 64 peers. The
+consequence: a peer whose onion changes needs a bridge restart. `BridgeBacklog` holds
+at most 200 packets for each of at most 256 leaf ids and is flushed only to a proven
+link.
+
+Not covered: the exchange authenticates the peer at link-up and does not encrypt or
+bind the rest of the stream. Against an attacker on the path that protection comes
+from Tor. Any key holder can still link to a hub (there is no allow-list of leaves),
+so gossip a hub floods is visible to anyone who connects with a key of their own.
+
+Tests: `LinkHandshakeTest`, `MalformedInputTest`, `SocketTransportSecurityTest`,
+`BridgeRoutingTest`.
+
+### 25.21 F-09: mvp transport limits and malformed input (`NOSLOP_SEC_F09_V1`)
+
+* **One bad packet.** The read loop in `SocketTransport` catches what the packet
+  handler throws and drops that packet. The transport runs in its own supervised scope
+  with an exception handler, so a failure in one link cannot cancel the scope it was
+  given (on phones, the UI's). `verify()`, `decryptDM()` and `encryptDM()` return false
+  or null for input that is not base64. Upstream had already wrapped the per-type
+  checks in `PacketVerifier` and `Envelope.verify`; the read loop and the two functions
+  were still open.
+* **Frames.** `FrameReader` replaces `readUTF8Line()`: 4 MB per line (the app's
+  `MAX_PACKET_CHARS`), 512 bytes before a strict transport has authenticated the peer,
+  60 s to finish a frame once it has started.
+* **Deadlines and caps** (`LinkLimits`): 30 s for link-up, 20 s for a write, 128 inbound
+  connections per listener including ones still handshaking. Handshake links send a
+  blank line every 20 s, and a proven link that is silent for 75 s is closed. Blank
+  lines were already skipped by every reader, so older nodes are unaffected.
+* **Bridge Android listener** (port 9999): 32 concurrent connections, a 45 s read
+  timeout and a 4 MB bounded line reader (`readBoundedLine`). A packet that throws is
+  dropped without closing the connection.
+* `SocketTransport.links` is now a snapshot replaced under the lock. Reading the map
+  from one read loop while another added a link could throw.
+
+Tests: `MalformedInputTest`, `SocketTransportSecurityTest`.
