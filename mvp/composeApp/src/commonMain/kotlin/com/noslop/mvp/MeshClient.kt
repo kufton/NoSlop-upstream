@@ -47,7 +47,11 @@ class MeshClient(
                 onDm?.invoke(dm.senderNodeId ?: packet.senderId, senderPub, content.text, dm.id, content.replyTo)
             }
             override suspend fun onHandshake(packet: NetworkPacket, hs: PeerHandshakePayload) {
-                onHandshake?.invoke(packet.type, hs)
+                // NOSLOP_SEC_F02_V1: hand on the target the signature was checked against. verifyPacket fills
+                // a missing payload target from the envelope before verifying, so the receiver must judge
+                // "is this for me" on the same value, not on a null it would wave through.
+                val target = hs.targetUserId ?: packet.targetUserId?.let(NodeId::toAndroid)
+                onHandshake?.invoke(packet.type, hs.copy(targetUserId = target))
             }
             override suspend fun onReaction(packet: NetworkPacket, r: ReactionPayload) {
                 onReaction?.invoke(r)
@@ -148,7 +152,11 @@ class MeshClient(
     /** Resolve a sender's X25519 enc-pubkey from a stored contact (for Android DMs lacking it in-payload). */
     var resolveEncPub: ((nodeId: String) -> String?)? = null
 
-    /** Called for an incoming handshake: (packetType "CONNECTION_REQUEST"|"USER_HANDSHAKE", payload). */
+    /**
+     * Called for an incoming, signature-verified handshake: (packetType "CONNECTION_REQUEST"|"USER_HANDSHAKE",
+     * payload). It fires for every handshake this node sees, whoever it is addressed to; the receiver
+     * decides with [decideHandshake] before acting on it.
+     */
     var onHandshake: ((type: String, hs: PeerHandshakePayload) -> Unit)? = null
 
     /** Called for every incoming REACTION (emoji on a post) — add or remove, see [ReactionPayload.action]. */

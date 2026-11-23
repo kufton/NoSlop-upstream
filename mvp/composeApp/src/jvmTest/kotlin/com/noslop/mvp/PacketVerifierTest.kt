@@ -35,6 +35,21 @@ class PacketVerifierTest {
         assertFalse(verifyPacket(unsigned), "unsigned handshake must be rejected")
     }
 
+    /** NOSLOP_SEC_F02_V1: the nonce the signature covers is the one that belongs to the packet type. */
+    @Test
+    fun signed_request_cannot_be_turned_into_a_user_handshake_with_an_unsigned_nonce() {
+        val ts = 1718900000500L
+        val sig = sign(handshake(ts, null).canonicalV2(), priv)                 // a CONNECTION_REQUEST, request_nonce = nonce-1
+        val relabelled = handshakePacket(pub, "target", handshake(ts, sig).copy(inReplyToNonce = "victims-pending-nonce"), "USER_HANDSHAKE")
+        assertFalse(verifyPacket(relabelled), "in_reply_to_nonce is not covered by a request's signature")
+
+        val accept = handshake(ts, null).copy(requestNonce = null, inReplyToNonce = "nonce-9")
+        val acceptSig = sign(accept.canonicalV2(), priv)
+        assertTrue(verifyPacket(handshakePacket(pub, "target", accept.copy(signature = acceptSig), "USER_HANDSHAKE")))
+        val swapped = accept.copy(signature = acceptSig, inReplyToNonce = "nonce-other")
+        assertFalse(verifyPacket(handshakePacket(pub, "target", swapped, "USER_HANDSHAKE")), "a changed in_reply_to_nonce must fail")
+    }
+
     @Test
     fun valid_reaction_passes_forged_fails() {
         val ts = 1718900001000L
