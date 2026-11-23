@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first  // NOSLOP_TOR_CIRCUIT_V1
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -110,6 +111,14 @@ object TorService {
     // Store active service IDs to allow unregistering
     private var activeMainServiceId: String? = null
     private var activeBurnableServiceId: String? = null
+
+    /**
+     * NOSLOP_SEC_F07_V1: one hidden-service change at a time. Registration is started from several
+     * places (Tor becoming ready, a new identity, the Hub handing the creator onion back); run side by
+     * side, two of them could both see "not registered", both send ADD_ONION, and the loser got Tor's
+     * "Onion address collision" reply. Held around every check-then-ADD_ONION / DEL_ONION sequence.
+     */
+    private val hiddenServiceMutex = kotlinx.coroutines.sync.Mutex()
 
     /** True after Android refused to start the Tor service from the background (cleared on the next start). */
     @Volatile var startBlockedInBackground: Boolean = false
@@ -518,11 +527,13 @@ object TorService {
         skipCreatorHiddenServiceRegistration = hosted
         scope.launch {
             if (hosted) {
-                val serviceId = activeBurnableServiceId
-                if (serviceId != null) {
-                    Logger.info(TAG, "Creator onion is now published by the Home HUB; withdrawing it here.")
-                    unregisterHiddenService(serviceId)
-                    activeBurnableServiceId = null
+                hiddenServiceMutex.withLock {
+                    val serviceId = activeBurnableServiceId
+                    if (serviceId != null) {
+                        Logger.info(TAG, "Creator onion is now published by the Home HUB; withdrawing it here.")
+                        unregisterHiddenService(serviceId)
+                        activeBurnableServiceId = null
+                    }
                 }
             } else if (burnablePrivateKeyB64 != null) {
                 currentBurnablePrivateKeyB64 = burnablePrivateKeyB64
@@ -536,12 +547,21 @@ object TorService {
 
     private fun triggerRegistration() {
         scope.launch {
+            hiddenServiceMutex.withLock { registerWantedHiddenServices() }
+        }
+    }
+
+    /** The body of [triggerRegistration]; the caller holds [hiddenServiceMutex]. */
+    private suspend fun registerWantedHiddenServices() {
+        run {
             if (skipHiddenServiceRegistration) {
                 Logger.info(TAG, "Skipping hidden service registration (Hub connected mode). Using Tor strictly as an outbound SOCKS5 proxy.")
             } else if (currentPrivateKeyB64 != null) {
-                val pubBytes = com.noslop.app.crypto.CryptoService.getPublicKeyFromPrivateKey(currentPrivateKeyB64!!)
-                val expectedServiceId = com.noslop.app.crypto.CryptoService.deriveOnionAddress(pubBytes).removeSuffix(".onion")
-                if (activeMainServiceId != expectedServiceId) {
+                // NOSLOP_SEC_F07_V1: an unreadable key gives null (and no registration), not an exception.
+                val expectedServiceId = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(currentPrivateKeyB64)?.removeSuffix(".onion")
+                if (expectedServiceId == null) {
+                    Logger.error(TAG, "The identity key can't be read; the main hidden service is not registered.")
+                } else if (activeMainServiceId != expectedServiceId) {
                     if (activeMainServiceId != null) {
                         Logger.info(TAG, "Unregistering stale hidden service $activeMainServiceId before re-registering with correct key.")
                         unregisterHiddenService(activeMainServiceId!!)
@@ -569,9 +589,10 @@ object TorService {
             if (skipCreatorHiddenServiceRegistration) {
                 Logger.info(TAG, "Skipping creator hidden service registration: the Home HUB publishes the creator onion.")
             } else if (currentBurnablePrivateKeyB64 != null) {
-                val pubBytes = com.noslop.app.crypto.CryptoService.getPublicKeyFromPrivateKey(currentBurnablePrivateKeyB64!!)
-                val expectedBurnableId = com.noslop.app.crypto.CryptoService.deriveOnionAddress(pubBytes).removeSuffix(".onion")
-                if (activeBurnableServiceId != expectedBurnableId) {
+                val expectedBurnableId = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(currentBurnablePrivateKeyB64)?.removeSuffix(".onion")
+                if (expectedBurnableId == null) {
+                    Logger.error(TAG, "The creator key can't be read; the creator hidden service is not registered.")
+                } else if (activeBurnableServiceId != expectedBurnableId) {
                     if (activeBurnableServiceId != null) {
                         unregisterHiddenService(activeBurnableServiceId!!)
                         activeBurnableServiceId = null
@@ -628,19 +649,21 @@ object TorService {
      */
     fun unregisterHiddenServices() {
         scope.launch {
-            if (activeMainServiceId != null) {
-                unregisterHiddenService(activeMainServiceId!!)
-                activeMainServiceId = null
-            }
-            // NOSLOP_HUB_CREATOR_HOSTING_V1: the creator onion stays until the Hub holds it.
-            if (skipCreatorHiddenServiceRegistration && activeBurnableServiceId != null) {
-                unregisterHiddenService(activeBurnableServiceId!!)
-                activeBurnableServiceId = null
+            hiddenServiceMutex.withLock {
+                if (activeMainServiceId != null) {
+                    unregisterHiddenService(activeMainServiceId!!)
+                    activeMainServiceId = null
+                }
+                // NOSLOP_HUB_CREATOR_HOSTING_V1: the creator onion stays until the Hub holds it.
+                if (skipCreatorHiddenServiceRegistration && activeBurnableServiceId != null) {
+                    unregisterHiddenService(activeBurnableServiceId!!)
+                    activeBurnableServiceId = null
+                }
             }
         }
     }
 
-    suspend fun unregisterBurnableHiddenService() {
+    suspend fun unregisterBurnableHiddenService() = hiddenServiceMutex.withLock {
         val serviceId = activeBurnableServiceId
         if (serviceId != null) {
             unregisterHiddenService(serviceId)
@@ -963,6 +986,10 @@ object TorService {
                 }
             }
         }
+    /** NOSLOP_SEC_F07_V1: a control-port reply line with any `PrivateKey=` value removed, for logs. */
+    internal fun redactControlReply(line: String): String =
+        if (line.contains("PrivateKey=")) line.substringBefore("PrivateKey=") + "PrivateKey=<redacted>" else line
+
     /**
      * Register a persistent or ephemeral Tor v3 hidden service for this node's mesh listener.
      *
@@ -1000,8 +1027,11 @@ object TorService {
 
                 // Build and send ADD_ONION command as raw text
                 // Syntax: ADD_ONION KeyType:KeyBlob [Flags=Detach] Port=VirtPort[,Target]
-                val cmd = "ADD_ONION $keyParam Flags=Detach Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}"
-                Logger.info(TAG, "Executing raw HS registration: ADD_ONION *** Flags=Detach Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}")
+                // NOSLOP_SEC_F07_V1: for a NEW key Tor is told not to send the private key back
+                // (DiscardPK); the reply is logged below and the app never uses that key.
+                val flags = if (keyParam.startsWith("NEW:")) "Detach,DiscardPK" else "Detach"
+                val cmd = "ADD_ONION $keyParam Flags=$flags Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}"
+                Logger.info(TAG, "Executing raw HS registration: ADD_ONION *** Flags=$flags Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}")
                 writer.print("$cmd\r\n")
                 writer.flush()
 
@@ -1010,12 +1040,12 @@ object TorService {
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     responseLines.add(line!!)
-                    Logger.debug(TAG, "ADD_ONION response line: $line")
+                    Logger.debug(TAG, "ADD_ONION response line: ${redactControlReply(line!!)}")
                     // Stop on final success (250 OK) or any error (5xx)
                     if (line!!.startsWith("250 ") || line!!.startsWith("5")) break
                 }
 
-                Logger.info(TAG, "ADD_ONION full response: $responseLines")
+                Logger.info(TAG, "ADD_ONION full response: ${responseLines.map(::redactControlReply)}")
 
                 // Extract ServiceID from response lines like "250-ServiceID=xxxxx"
                 val serviceId = responseLines
@@ -1035,9 +1065,9 @@ object TorService {
                     onAddressReady(onionAddress)
                 } else if (responseLines.any { it.contains("550 Onion address collision") }) {
                     Logger.info(TAG, "Onion address collision: Hidden service already active.")
-                    if (privateKeyB64 != null) {
-                        val pubBytes = com.noslop.app.crypto.CryptoService.getPublicKeyFromPrivateKey(privateKeyB64)
-                        val derived = com.noslop.app.crypto.CryptoService.deriveOnionAddress(pubBytes)
+                    // NOSLOP_SEC_F07_V1: the address comes from the key's PUBLIC half, or not at all.
+                    val derived = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(privateKeyB64)
+                    if (privateKeyB64 != null && derived != null) {
                         val serviceId = derived.removeSuffix(".onion")
                         if (privateKeyB64 == currentPrivateKeyB64) {
                             activeMainServiceId = serviceId
@@ -1048,7 +1078,7 @@ object TorService {
                         onAddressReady(derived)
                     }
                 } else {
-                    Logger.error(TAG, "ADD_ONION response missing ServiceID. Raw response: $responseLines")
+                    Logger.error(TAG, "ADD_ONION response missing ServiceID. Raw response: ${responseLines.map(::redactControlReply)}")
                 }
 
                 channel.close()

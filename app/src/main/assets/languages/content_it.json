@@ -1085,5 +1085,10 @@
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Richiesta non inviata a {handle}: la tua identità Creator non è più su questo dispositivo. Ripristinala in Studio con «Ripristina identità Creator», poi riprova.",
   "Request not sent: this device has no identity yet.": "Richiesta non inviata: questo dispositivo non ha ancora un'identità.",
   "Request not sent: {handle} is blocked on this device.": "Richiesta non inviata: {handle} è bloccato su questo dispositivo.",
-  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Impossibile connettersi a Tor: un'altra app sta usando la porta Tor di NoSlop ({port}). Chiudi quell'app o riavvia il telefono, poi tocca «Riprova»."
+  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Impossibile connettersi a Tor: un'altra app sta usando la porta Tor di NoSlop ({port}). Chiudi quell'app o riavvia il telefono, poi tocca «Riprova».",
+  "Sign in to your Hub?": "Accedere al tuo Hub?",
+  "HUB ADDRESS:": "INDIRIZZO DELL'HUB:",
+  "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "In questo modo accedi alla pagina web dell'Hub all'indirizzo qui sopra con la tua chiave di identità. Continua solo se hai aperto tu stesso quella pagina.",
+  "Sign in": "Accedi",
+  "This login code is not from your linked Hub.": "Questo codice di accesso non proviene dal tuo Hub collegato."
 }

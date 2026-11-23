@@ -1085,5 +1085,10 @@
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Nem sikerült elküldeni a kérést {handle} számára: az alkotói azonosítód már nincs ezen az eszközön. Állítsd vissza a Stúdióban az „Alkotói azonosító visszaállítása” gombbal, majd próbáld újra.",
   "Request not sent: this device has no identity yet.": "A kérés nem ment el: ezen az eszközön még nincs azonosító.",
   "Request not sent: {handle} is blocked on this device.": "A kérés nem ment el: {handle} le van tiltva ezen az eszközön.",
-  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "A Tor nem tudott csatlakozni: egy másik alkalmazás használja a NoSlop Tor-portját ({port}). Zárd be azt az alkalmazást, vagy indítsd újra a telefont, majd koppints az „Újrapróbálás” gombra."
+  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "A Tor nem tudott csatlakozni: egy másik alkalmazás használja a NoSlop Tor-portját ({port}). Zárd be azt az alkalmazást, vagy indítsd újra a telefont, majd koppints az „Újrapróbálás” gombra.",
+  "Sign in to your Hub?": "Bejelentkezel a Hubodra?",
+  "HUB ADDRESS:": "HUB CÍME:",
+  "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "Ezzel a fenti címen lévő Hub weboldalra jelentkezel be a személyazonossági kulcsoddal. Csak akkor folytasd, ha azt az oldalt te magad nyitottad meg.",
+  "Sign in": "Bejelentkezés",
+  "This login code is not from your linked Hub.": "Ez a bejelentkezési kód nem a társított Hubodtól származik."
 }

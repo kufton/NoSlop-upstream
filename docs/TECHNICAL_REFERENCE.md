@@ -3035,8 +3035,9 @@ Built 2026-11-22 (Hub build only, `NOSLOP_ENABLE_HUB=true`), together with HAI-N
   refuses unsigned, stale (±5 min), replayed or foreign-key requests (401). Before, `/api/invoke` let every
   `sync_*`, `get_dms` and `get_mesh_peers` command through without login, on the same onion as the mesh
   port, so any contact could read the DM mirror, replace the contact list or drain the inbox.
-* **Routes** as before: the LAN address the Hub was linked at (cleartext only where the network security
-  config allows it), else the personal onion on port 8080 over Tor. Bodies are built with Gson, so a
+* **Routes**: the personal onion on port 8080 over Tor, derived from our own key. The LAN address the
+  Hub was linked at is tried first only for the public or already-encrypted bulk transfers, and only
+  where the network security config allows cleartext to it (§25.11). Bodies are built with Gson, so a
   relayed packet keeps its member order (org.json reorders members; the envelope digest covers Gson's
   rendering).
 * **`hub_send`** replaces the destination-less push. `MeshTransport.sendPacket(onion, packet)` hands the
@@ -3912,6 +3913,98 @@ Tests: `GossipServiceTest`.
   deletes it and restarts from zero.
 
 Tests: `MediaOwnershipAndChunkSecurityTest`.
+
+## 25. Security sweep 2026-11-23 (ported onto 0.8.2)
+
+Findings F-01 to F-24 of the 2026-11-23 sweep were written against 0.4.8-alpha. Each was checked
+again against 0.8.2-alpha; only what still applied was changed.
+
+### 25.10 F-03: what the identity key signs for a Hub web login (`NOSLOP_SEC_F03_V1`)
+
+Hub build only (`NOSLOP_ENABLE_HUB=true`). Still present in 0.8.2: `handleQrLogin` signed the `session`
+of a scanned `{"type":"hainet_auth","session":S,"ip":H}` code as it stood and posted the signature to
+`http://H:8080/api/auth/qr/verify` with no question asked; `verifyAndLinkHub` did the same with the
+`session_id` a host returned from `/api/auth/qr/init`. `S` could be any mesh signed string, the
+envelope string of §1 of the wire reference included, so one scan of a hostile code gave a valid
+signature in the user's name to a host the code chose.
+
+The Hub verifies the signature over the session id exactly as sent, so the signed message can't get a
+label without a Hub change (the owner API of §16.58 has one, `noslop-hub-api-v1`; this older login does
+not). Fixed on the phone alone, in `data/HubLogin.kt`:
+
+* **Only a plain token is signed** (`isSafeSessionId`): 16–128 characters of `A-Z a-z 0-9 _ - + / =`.
+  Every string the mesh signs contains `:` (the length-prefixed `encodeForSigning` forms and the
+  colon-joined ones) or `|` (the pipe-joined ones), so no accepted id is one of them. UUID, hex and
+  Base64 ids all pass, whatever the Hub issues. **A new signed-string format must keep a `:` or `|`
+  in it** (anything built with `encodeForSigning` does).
+* **A scanned code is answered only at the linked Hub** (`resolveQrLoginHost`): its LAN address from
+  `hub_deployment_status`, or the onion our own key gives. `localhost` / `127.0.0.1` / `0.0.0.0` stand
+  for the linked LAN address; the `10.0.2.2` emulator fallback is gone. No Hub linked: refused.
+* **The user confirms** (`QRScanScreen`): a dialog names the host; nothing is signed or sent on scan.
+  `handleQrLogin` repeats both checks itself.
+* `verifyAndLinkHub`: the same token rule for the host's `session_id`, the body built with org.json
+  (it was spliced into a string), and **only HTTP 200 links** (404 counted, so any web server
+  "linked", after which the phone withdrew its own onion). It also returns at once without the HUB
+  built in.
+
+Not closed here (it needs a change on the Hub: a labelled signed string that names the host): the signature is not bound to
+the host, so a host the user links by address can pass a real Hub's session id through and use the
+answer there; and a code shown to the user by someone else is still a login for that someone if the
+user confirms it (true of every QR login).
+
+Tests: `HubLoginTest`.
+
+### 25.11 F-06: the Hub API after `NOSLOP_HUB_OWNER_API_V1` (`NOSLOP_SEC_F06_V1`)
+
+* **No authentication: fixed upstream** by the owner signature of §16.58 (labelled, length-prefixed,
+  with timestamp, nonce and body hash; not usable as a mesh signature, and no mesh signature is
+  usable as it).
+* **Answers trusted, and secrets in cleartext on the LAN route: changed here.** The owner signature
+  proves the phone to the Hub. Nothing proved the Hub to the phone, and `http://<lan-ip>:8080` is
+  plain HTTP: whoever answers at that address on the network the phone is on could read the request
+  (`creator_identity_set` carries the creator's private keys, `sync_push_dms` DM text,
+  `hub_contacts_push` the contact list), replay the still-fresh signed request to the real Hub's onion
+  and read the answer, or answer itself (`get_mesh_peers` restores contacts as accepted,
+  `sync_pull_dms` has the phone send DMs in the user's name, `get_node_info`, `hub_status`). Now
+  (`HubClient.lanRouteAllowed`) the LAN route carries only `creator_content_sync`, `creator_media_put`
+  (the creator's public posts and media) and `POST /api/backup/push` (an encrypted archive). Everything
+  else goes by onion only, where Tor encrypts the stream and only a holder of our identity key can
+  answer; the onion is `CryptoService.onionOf(our key)`, not the stored address. A stock build never
+  used the LAN route (the network security config refuses cleartext to LAN addresses), so this
+  changes only builds that opted in.
+* **Kept as the owner decided** (D01, D05, §16.58): over the onion route the Hub is the user's own
+  node holding the same identity key, so its contact list, its Web UI feed and DMs written in its Web
+  UI are taken as before, and DM text is still mirrored to it (`sync_push_dms`) for the Web UI.
+* **Not changed:** the deploy script still publishes port 8080 on the personal onion, next to the mesh
+  port. The API there now refuses unsigned requests, but the Web UI and its login endpoints are
+  reachable by anyone who knows the onion address.
+
+Tests: `HubLoginTest.onlyPublicOrEncryptedBulkTransfersMayUseTheCleartextLanRoute`.
+
+### 25.12 F-07: Ed25519 key parsing fails closed (`NOSLOP_SEC_F07_V1`)
+
+* **The collision path: fixed upstream.** On Tor's `550 Onion address collision` reply
+  `registerHiddenService` derives the address through `getPublicKeyFromPrivateKey`, and the parsers
+  refuse a 48-byte private key as a public key (and a 44-byte public key as a private one).
+* **The "last 32 bytes" fallbacks: removed here** from `getEd25519PrivateKeyParams` and
+  `getEd25519PublicKeyParams`. Any other 33+ byte blob was still read as a key, so one key had many
+  accepted spellings (each a different `sender_id` to block lists and rate limits) and a caller bug
+  like the old collision path would again go unnoticed. Now such bytes throw: `verify`, `isOnionOf`,
+  `onionOf`, `tripcodeOfKey` answer false / null, `sign` throws, `getRawEd25519Seed` answers null.
+  `onionAddressForPrivateKey` is the one way from a private key to an address; `TorService` uses it on
+  a collision and when working out which service should be registered (an unreadable key now logs and
+  registers nothing, instead of throwing inside the coroutine).
+* **One hidden-service change at a time**: `TorService.hiddenServiceMutex` is held around every
+  check-then-`ADD_ONION` / `DEL_ONION` sequence, so two registrations started together no longer race
+  into the collision reply.
+* A `NEW` key is requested with `Flags=Detach,DiscardPK`, and `PrivateKey=` is removed from logged
+  control replies (`redactControlReply`).
+* `QRScanScreen` refuses a scanned contact whose key is not an Ed25519 public key.
+* **Not changed:** the X25519 parsers keep their fallback. The Hub DM pull passes a contact's Ed25519
+  key to `sealHubDm` when the contact has no encryption key yet and relies on it; removing it needs
+  such callers changed first. `mvp` iOS `raw32()` (`Platform.ios.kt`) has the same "last 32 bytes" rule for both key kinds.
+
+Tests: `CryptoKeyParsingTest`.
 
 ---
 

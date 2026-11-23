@@ -3907,22 +3907,37 @@ fun toggleAggregator() {
     }
 fun clearLogFile() { Logger.clearLog() }
 
+    /**
+     * NOSLOP_SEC_F03_V1: the host a scanned Hub login code will be answered at, or null when the code
+     * must be refused (see [com.noslop.app.data.HubLogin]). Nothing is signed or sent here; the scan
+     * screen shows this host and asks before [handleQrLogin] runs.
+     */
+    suspend fun resolveQrLoginTarget(sessionId: String, ip: String): String? {
+        if (!com.noslop.app.HubFeature.enabled) return null // NOSLOP_HUB_BUILD_SWITCH_V1
+        if (!com.noslop.app.data.HubLogin.isSafeSessionId(sessionId)) {
+            Logger.warn("QR_LOGIN", "Refused a Hub login code: the session id is not a plain token")
+            return null
+        }
+        val ownOnion = withContext(Dispatchers.IO) { repository.getLocalIdentity() }
+            ?.let { CryptoService.onionOf(it.publicKeyB64) }
+        return com.noslop.app.data.HubLogin.resolveQrLoginHost(ip, repository.getAppSetting(com.noslop.app.HubFeature.STATUS_KEY), ownOnion)
+    }
+
     fun handleQrLogin(sessionId: String, ip: String) {
         if (!com.noslop.app.HubFeature.enabled) return // NOSLOP_HUB_BUILD_SWITCH_V1
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                var targetIp = ip
-                // If scanned from a local browser or the hub binds to 0.0.0.0,
-                // resolve to the known Hub IP from deployment status
-                if (targetIp == "localhost" || targetIp == "127.0.0.1" || targetIp == "0.0.0.0") {
-                    val hubStatus = hubDeploymentStatus.value
-                    if (hubStatus != null && hubStatus.contains("Active at ")) {
-                        targetIp = hubStatus.substringAfter("Active at ").trim()
-                    } else {
-                        targetIp = "10.0.2.2" // Fallback to emulator host if missing
+                // NOSLOP_SEC_F03_V1: checked again here, so no caller can have an arbitrary string
+                // signed or have the signature sent to a host other than the linked Hub.
+                val targetIp = resolveQrLoginTarget(sessionId, ip)
+                if (targetIp == null) {
+                    Logger.warn("QR_LOGIN", "Refused a Hub login: not a login code of the linked Hub")
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(getApplication(), com.noslop.app.util.LanguageManager.translate("This login code is not from your linked Hub."), android.widget.Toast.LENGTH_LONG).show()
                     }
+                    return@launch
                 }
-                
+
                 Logger.info("QR_LOGIN", "Attempting QR auth → $targetIp (session=${sessionId.take(8)}…)")
                 
                 val identity = repository.getLocalIdentity()
@@ -3951,11 +3966,7 @@ fun clearLogFile() { Logger.clearLog() }
                 connection.readTimeout = 5000
                 connection.doOutput = true
 
-                val payload = org.json.JSONObject().apply {
-                    put("session_id", sessionId)
-                    put("public_key", identity.publicKeyB64)
-                    put("signature", signature)
-                }.toString()
+                val payload = com.noslop.app.data.HubLogin.verifyBody(sessionId, identity.publicKeyB64, signature)
 
                 connection.outputStream.use { os ->
                     val input = payload.toByteArray(Charsets.UTF_8)
@@ -3988,6 +3999,10 @@ fun clearLogFile() { Logger.clearLog() }
     }
 
     fun verifyAndLinkHub(ip: String, onResult: (Boolean, String?) -> Unit) {
+        if (!com.noslop.app.HubFeature.enabled) { // NOSLOP_HUB_BUILD_SWITCH_V1
+            onResult(false, com.noslop.app.util.LanguageManager.translate("HUB support is not part of this build."))
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val identity = repository.getLocalIdentity()
@@ -4014,19 +4029,15 @@ fun clearLogFile() { Logger.clearLog() }
                 
                 val initResponse = initConn.inputStream.bufferedReader().use { it.readText() }
                 val sessionId = org.json.JSONObject(initResponse).optString("session_id")
-                if (sessionId.isBlank()) {
+                // NOSLOP_SEC_F03_V1: the host chose this id. Only a plain token is signed (HubLogin),
+                // so a host posing as a Hub can't get a mesh signed string signed.
+                if (!com.noslop.app.data.HubLogin.isSafeSessionId(sessionId)) {
                     withContext(Dispatchers.Main) { onResult(false, com.noslop.app.util.LanguageManager.translate("Invalid Hub response (No session ID)")) }
                     return@launch
                 }
                 
                 val signature = CryptoService.sign(sessionId, identity.privateKeyB64)
-                val payload = """
-                    {
-                        "session_id": "$sessionId",
-                        "public_key": "${identity.publicKeyB64}",
-                        "signature": "$signature"
-                    }
-                """.trimIndent()
+                val payload = com.noslop.app.data.HubLogin.verifyBody(sessionId, identity.publicKeyB64, signature)
                 
                 val verifyUrl = java.net.URL("http://$ip:8080/api/auth/qr/verify")
                 val verifyConn = verifyUrl.openConnection(proxy) as java.net.HttpURLConnection
@@ -4041,7 +4052,8 @@ fun clearLogFile() { Logger.clearLog() }
                 
                 val code = verifyConn.responseCode
                 withContext(Dispatchers.Main) {
-                    if (code == 200 || code == 404) {
+                    // NOSLOP_SEC_F03_V1: only 200 links. 404 used to count, so any web server "linked".
+                    if (com.noslop.app.data.HubLogin.isVerifySuccess(code)) {
                         onResult(true, null)
                     } else if (code == 401) {
                         onResult(false, com.noslop.app.util.LanguageManager.translate("Identity mismatch. This Hub is owned by another user."))

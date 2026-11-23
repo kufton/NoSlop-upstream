@@ -1085,5 +1085,10 @@
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Verzoek aan {handle} niet verzonden: je maker-identiteit staat niet meer op dit apparaat. Herstel hem in Studio met 'Maker-identiteit herstellen' en probeer het opnieuw.",
   "Request not sent: this device has no identity yet.": "Verzoek niet verzonden: dit apparaat heeft nog geen identiteit.",
   "Request not sent: {handle} is blocked on this device.": "Verzoek niet verzonden: {handle} is geblokkeerd op dit apparaat.",
-  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor kon geen verbinding maken: een andere app gebruikt de Tor-poort van NoSlop ({port}). Sluit die app of herstart je telefoon en tik dan op 'Opnieuw proberen'."
+  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor kon geen verbinding maken: een andere app gebruikt de Tor-poort van NoSlop ({port}). Sluit die app of herstart je telefoon en tik dan op 'Opnieuw proberen'.",
+  "Sign in to your Hub?": "Aanmelden bij je Hub?",
+  "HUB ADDRESS:": "HUB-ADRES:",
+  "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "Hiermee meld je je met je identiteitssleutel aan op de Hub-webpagina op het bovenstaande adres. Ga alleen verder als je die pagina zelf hebt geopend.",
+  "Sign in": "Aanmelden",
+  "This login code is not from your linked Hub.": "Deze aanmeldcode is niet van je gekoppelde Hub."
 }

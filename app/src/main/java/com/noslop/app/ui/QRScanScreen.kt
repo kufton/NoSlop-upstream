@@ -79,6 +79,8 @@ fun QRScanScreen(
     var scannedRawData by remember { mutableStateOf<String?>(null) }
     var parsedPeer by remember { mutableStateOf<QRScannedPeer?>(null) }
     var showConfirmDialog by remember { mutableStateOf(false) }
+    // NOSLOP_SEC_F03_V1: (session id, linked Hub host) of a scanned Hub login code the user has not confirmed yet.
+    var pendingHubLogin by remember { mutableStateOf<Pair<String, String>?>(null) }
     // D10b: where the identity came from (camera, picture or paste); only a camera scan verifies.
     var scanSource by remember { mutableStateOf(com.noslop.app.data.ContactIntro.QR_CAMERA) }
     
@@ -119,9 +121,15 @@ fun QRScanScreen(
                         val ip = authJson.optString("ip")
                         
                         if (sessionId.isNotBlank() && ip.isNotBlank()) {
-                            viewModel?.handleQrLogin(sessionId, ip)
-                            Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Authenticating with Hub..."), Toast.LENGTH_SHORT).show()
-                            onDismiss()
+                            // NOSLOP_SEC_F03_V1: a scan signs and sends nothing. The code must be a
+                            // plain session token for the linked Hub, and the user confirms the host.
+                            val target = viewModel?.resolveQrLoginTarget(sessionId, ip)
+                            if (target != null) {
+                                pendingHubLogin = sessionId to target
+                            } else {
+                                Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("This login code is not from your linked Hub."), Toast.LENGTH_LONG).show()
+                                scannedRawData = null
+                            }
                             return@LaunchedEffect
                         }
                     }
@@ -130,7 +138,10 @@ fun QRScanScreen(
                 }
 
                 val peer = com.noslop.app.util.Json.gson.fromJson(raw, QRScannedPeer::class.java)
-                if (peer.handle.isNotBlank() && peer.publicKey.isNotBlank() && peer.onionAddress.isNotBlank()) {
+                // NOSLOP_SEC_F07_V1: a key that is not an Ed25519 public key is refused here (key
+                // parsing no longer guesses), before a request is built from it.
+                if (peer.handle.isNotBlank() && peer.publicKey.isNotBlank() && peer.onionAddress.isNotBlank() &&
+                    com.noslop.app.crypto.CryptoService.onionOf(peer.publicKey) != null) {
                     parsedPeer = peer
                     showConfirmDialog = true
                 } else {
@@ -354,6 +365,44 @@ fun QRScanScreen(
                         TextButton(onClick = { showManualEntry = false }) {
                             Text("Cancel".tr, color = TextMuted)
                         }
+                    }
+                )
+            }
+
+            pendingHubLogin?.let { (loginSession, loginHost) ->
+                AlertDialog(
+                    onDismissRequest = {
+                        pendingHubLogin = null
+                        scannedRawData = null
+                    },
+                    properties = DialogProperties(dismissOnClickOutside = false),
+                    containerColor = SurfaceDark,
+                    title = { Text("Sign in to your Hub?".tr, color = TextLight, fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text("HUB ADDRESS:".tr, color = TextMuted, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            Text(loginHost, color = AccentGreen, fontFamily = FontFamily.Monospace, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
+                            Text("This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.".tr, style = MaterialTheme.typography.bodySmall, color = TextMuted, modifier = Modifier.padding(top = 12.dp))
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel?.handleQrLogin(loginSession, loginHost)
+                                Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Authenticating with Hub..."), Toast.LENGTH_SHORT).show()
+                                pendingHubLogin = null
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                        ) {
+                            Text("Sign in".tr, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            pendingHubLogin = null
+                            scannedRawData = null
+                        }) { Text("Cancel".tr, color = TextMuted) }
                     }
                 )
             }

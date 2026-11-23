@@ -72,13 +72,10 @@ object CryptoService {
         if (encoded.size == 32 || encoded.size == 64) {
             return Ed25519PrivateKeyParameters(encoded, 0)
         }
-        return try {
-            PrivateKeyFactory.createKey(encoded) as Ed25519PrivateKeyParameters
-        } catch (e: Exception) {
-            Logger.warn(TAG, "PrivateKeyFactory parsing failed (${e.message}), extracting raw 32-byte seed")
-            val seed = if (encoded.size >= 32) encoded.copyOfRange(encoded.size - 32, encoded.size) else encoded
-            Ed25519PrivateKeyParameters(seed, 0)
-        }
+        // NOSLOP_SEC_F07_V1: no "last 32 bytes" fallback. Bytes that are not an Ed25519 private key
+        // are refused (sign() throws, getRawEd25519Seed() answers null) instead of becoming a key.
+        return PrivateKeyFactory.createKey(encoded) as? Ed25519PrivateKeyParameters
+            ?: throw IllegalArgumentException("Not an Ed25519 private key")
     }
 
     private fun getEd25519PublicKeyParams(encoded: ByteArray): Ed25519PublicKeyParameters {
@@ -88,12 +85,26 @@ object CryptoService {
         if (encoded.size == 32) {
             return Ed25519PublicKeyParameters(encoded, 0)
         }
+        // NOSLOP_SEC_F07_V1: no "last 32 bytes" fallback. It let any 33+ byte blob stand for a public
+        // key (several spellings of one key, and private-key bytes read as a public key); such input
+        // now throws, which verify() / isOnionOf() / tripcodeOfKey() report as false / null.
+        return PublicKeyFactory.createKey(encoded) as? Ed25519PublicKeyParameters
+            ?: throw IllegalArgumentException("Not an Ed25519 public key")
+    }
+
+    /**
+     * NOSLOP_SEC_F07_V1: the onion address of the hidden service an Ed25519 private key publishes,
+     * always through the matching public key; null when the key can't be read. For callers that hold
+     * only the private key (Tor's "Onion address collision" reply), so that private bytes never reach
+     * [deriveOnionAddress].
+     */
+    fun onionAddressForPrivateKey(privateKeyB64: String?): String? {
+        if (privateKeyB64.isNullOrBlank()) return null
         return try {
-            PublicKeyFactory.createKey(encoded) as Ed25519PublicKeyParameters
+            deriveOnionAddress(getPublicKeyFromPrivateKey(privateKeyB64))
         } catch (e: Exception) {
-            Logger.warn(TAG, "PublicKeyFactory parsing failed (${e.message}), extracting raw 32-byte public key")
-            val key = if (encoded.size >= 32) encoded.copyOfRange(encoded.size - 32, encoded.size) else encoded
-            Ed25519PublicKeyParameters(key, 0)
+            Logger.warn(TAG, "Could not derive the onion address of a private key: ${e.javaClass.simpleName}")
+            null
         }
     }
 
