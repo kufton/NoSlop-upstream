@@ -1083,6 +1083,7 @@
   "Your Feed, Zero Algorithms": "Fluxul tău, zero algoritmi",
   "Follow creators on the mesh and read the open web through a tracker-free aggregator you control.": "Urmărește creatori în mesh și citește webul deschis printr-un agregator fără trackere, pe care îl controlezi tu.",
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Cererea către {handle} nu a fost trimisă: identitatea ta de creator nu mai este pe acest dispozitiv. Restaureaz-o în Studio cu „Restaurează identitatea de creator”, apoi încearcă din nou.",
+  "Request not sent: that contact's key is not valid.": "Cererea nu a fost trimisă: cheia acelui contact nu este validă.",
   "Request not sent: this device has no identity yet.": "Cererea nu a fost trimisă: acest dispozitiv nu are încă o identitate.",
   "Request not sent: {handle} is blocked on this device.": "Cererea nu a fost trimisă: {handle} este blocat pe acest dispozitiv.",
   "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor nu s-a putut conecta: o altă aplicație folosește portul Tor al NoSlop ({port}). Închide aplicația respectivă sau repornește telefonul, apoi atinge „Reîncearcă”.",

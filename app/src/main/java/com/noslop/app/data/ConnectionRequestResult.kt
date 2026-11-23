@@ -22,5 +22,8 @@ enum class ConnectionRequestResult(val ok: Boolean) {
     NO_CREATOR_IDENTITY(false),
 
     /** This device has no personal identity. Nothing was stored or sent. */
-    NO_PERSONAL_IDENTITY(false)
+    NO_PERSONAL_IDENTITY(false),
+
+    /** NOSLOP_SEC_F07_V1: the contact's key is not a valid Ed25519 public key. Nothing was stored or sent. */
+    INVALID_KEY(false)
 }

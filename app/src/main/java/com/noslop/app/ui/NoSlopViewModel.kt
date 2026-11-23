@@ -3386,6 +3386,8 @@ fun toggleAggregator() {
                 com.noslop.app.util.LanguageManager.translate("Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.").replace("{handle}", name) to android.widget.Toast.LENGTH_LONG
             com.noslop.app.data.ConnectionRequestResult.NO_PERSONAL_IDENTITY ->
                 com.noslop.app.util.LanguageManager.translate("Request not sent: this device has no identity yet.") to android.widget.Toast.LENGTH_LONG
+            com.noslop.app.data.ConnectionRequestResult.INVALID_KEY ->
+                com.noslop.app.util.LanguageManager.translate("Request not sent: that contact's key is not valid.") to android.widget.Toast.LENGTH_LONG
             com.noslop.app.data.ConnectionRequestResult.BLOCKED ->
                 com.noslop.app.util.LanguageManager.translate("Request not sent: {handle} is blocked on this device.").replace("{handle}", name) to android.widget.Toast.LENGTH_LONG
             // acceptConnectionRequest logs the refusal; the request it would have answered is already gone.

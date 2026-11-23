@@ -1083,6 +1083,7 @@
   "Your Feed, Zero Algorithms": "Ваша стрічка, нуль алгоритмів",
   "Follow creators on the mesh and read the open web through a tracker-free aggregator you control.": "Стежте за авторами в mesh-мережі й читайте відкритий інтернет через агрегатор без трекерів, яким керуєте ви.",
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Запит для {handle} не надіслано: вашої особи автора більше немає на цьому пристрої. Відновіть її в розділі «Студія» кнопкою «Відновити особу автора» і спробуйте знову.",
+  "Request not sent: that contact's key is not valid.": "Запит не надіслано: ключ цього контакту недійсний.",
   "Request not sent: this device has no identity yet.": "Запит не надіслано: на цьому пристрої ще немає особи.",
   "Request not sent: {handle} is blocked on this device.": "Запит не надіслано: {handle} заблоковано на цьому пристрої.",
   "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor не зміг підключитися: інший застосунок використовує порт Tor застосунку NoSlop ({port}). Закрийте цей застосунок або перезапустіть телефон, а потім натисніть «Повторити».",

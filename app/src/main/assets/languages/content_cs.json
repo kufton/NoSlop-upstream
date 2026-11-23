@@ -1083,6 +1083,7 @@
   "Your Feed, Zero Algorithms": "Váš kanál, žádné algoritmy",
   "Follow creators on the mesh and read the open web through a tracker-free aggregator you control.": "Sledujte tvůrce v síti mesh a čtěte otevřený web přes agregátor bez sledovačů, který máte pod kontrolou.",
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Žádost pro {handle} nebyla odeslána: vaše identita tvůrce už v tomto zařízení není. Obnovte ji ve Studiu přes „Obnovit identitu tvůrce“ a zkuste to znovu.",
+  "Request not sent: that contact's key is not valid.": "Žádost nebyla odeslána: klíč tohoto kontaktu není platný.",
   "Request not sent: this device has no identity yet.": "Žádost nebyla odeslána: toto zařízení zatím nemá žádnou identitu.",
   "Request not sent: {handle} is blocked on this device.": "Žádost nebyla odeslána: {handle} je v tomto zařízení zablokován.",
   "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor se nemohl připojit: jiná aplikace používá port Tor aplikace NoSlop ({port}). Zavřete tuto aplikaci nebo restartujte telefon a pak klepněte na „Opakovat“.",

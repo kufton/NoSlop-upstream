@@ -1083,6 +1083,7 @@
   "Your Feed, Zero Algorithms": "Twój kanał, zero algorytmów",
   "Follow creators on the mesh and read the open web through a tracker-free aggregator you control.": "Obserwuj twórców w sieci mesh i czytaj otwarty internet przez agregator bez śledzenia, nad którym masz kontrolę.",
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Nie wysłano prośby do {handle}: Twojej tożsamości twórcy nie ma już na tym urządzeniu. Przywróć ją w Studio za pomocą „Przywróć tożsamość twórcy”, a potem spróbuj ponownie.",
+  "Request not sent: that contact's key is not valid.": "Nie wysłano prośby: klucz tego kontaktu jest nieprawidłowy.",
   "Request not sent: this device has no identity yet.": "Nie wysłano prośby: to urządzenie nie ma jeszcze tożsamości.",
   "Request not sent: {handle} is blocked on this device.": "Nie wysłano prośby: {handle} jest zablokowany na tym urządzeniu.",
   "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor nie mógł nawiązać połączenia: inna aplikacja używa portu Tor aplikacji NoSlop ({port}). Zamknij tę aplikację lub uruchom ponownie telefon, a potem dotknij „Ponów”.",

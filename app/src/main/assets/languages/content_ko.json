@@ -1083,6 +1083,7 @@
   "Your Feed, Zero Algorithms": "나만의 피드, 알고리즘 제로",
   "Follow creators on the mesh and read the open web through a tracker-free aggregator you control.": "메시에서 크리에이터를 팔로우하고, 직접 관리하는 추적기 없는 수집기로 열린 웹을 읽으세요.",
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "{handle}님에게 요청을 보내지 못했습니다: 크리에이터 신원이 더 이상 이 기기에 없습니다. 스튜디오에서 '크리에이터 신원 복원'으로 복원한 뒤 다시 시도하세요.",
+  "Request not sent: that contact's key is not valid.": "요청을 보내지 않았습니다: 해당 연락처의 키가 유효하지 않습니다.",
   "Request not sent: this device has no identity yet.": "요청을 보내지 못했습니다: 이 기기에 아직 신원이 없습니다.",
   "Request not sent: {handle} is blocked on this device.": "요청을 보내지 못했습니다: {handle}님은 이 기기에서 차단되어 있습니다.",
   "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor에 연결할 수 없습니다: 다른 앱이 NoSlop의 Tor 포트({port})를 사용하고 있습니다. 그 앱을 닫거나 휴대폰을 다시 시작한 다음 '다시 시도'를 누르세요.",

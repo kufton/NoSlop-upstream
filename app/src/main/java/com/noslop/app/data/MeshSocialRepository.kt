@@ -1197,8 +1197,13 @@ class MeshSocialRepository(
             }
         }
 
-        val pubBytes = android.util.Base64.decode(publicKeyB64, android.util.Base64.DEFAULT)
-        val tripcode = CryptoService.deriveTripcode(pubBytes)
+        // NOSLOP_SEC_F07_V1: key parsing fails closed now, so a malformed key must not crash the caller.
+        val tripcode = try {
+            CryptoService.deriveTripcode(android.util.Base64.decode(publicKeyB64, android.util.Base64.DEFAULT))
+        } catch (e: Exception) {
+            Logger.warn(TAG, "Not sending CONNECTION_REQUEST: malformed public key")
+            return@withContext ConnectionRequestResult.INVALID_KEY
+        }
         val nonce = java.util.UUID.randomUUID().toString().replace("-", "")
         val targetOnion = onionAddress.ifBlank { existing?.onionAddress ?: "" }
         val isAcceptedFriend = existing != null && existing.relationship == PeerRelationship.ACCEPTED
