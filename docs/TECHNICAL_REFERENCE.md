@@ -3914,10 +3914,62 @@ Tests: `GossipServiceTest`.
 
 Tests: `MediaOwnershipAndChunkSecurityTest`.
 
+---
+
 ## 25. Security sweep 2026-11-23 (ported onto 0.8.2)
 
-Findings F-01 to F-24 of the 2026-11-23 sweep were written against 0.4.8-alpha. Each was checked
-again against 0.8.2-alpha; only what still applied was changed.
+The sweep was run against an older snapshot (0.4.8-alpha). Each finding was checked again
+against 0.8.2-alpha; this section records what was already closed and what was changed.
+
+### 25.1 F-01, unsolicited `USER_HANDSHAKE` makes a peer trusted: `app/` already closed
+Closed by C01/D06/D07 (§23). `HandshakePacketHandler.handleUserHandshake` promotes a peer
+only from `OUTGOING_PENDING` (created only by `sendConnectionRequest`, a user action) and
+only when the v2-signed `in_reply_to_nonce` equals the stored `pendingNonce`. Rows made by
+an incoming request (`INCOMING_PENDING`), a discoverable announce or a group stub (`NONE`)
+are refused. No change. Tests: `HandshakeSecurityTest`, `PeerTrustInvariantTest`.
+
+### 25.2 F-02, unsigned and replayable handshake key: `app/` already closed
+Closed by C02/D07 and the E2 envelope. The only accepted handshake signature
+(`CryptoService.canonicalHandshakePayloadV2`) covers the X25519 key, the recipient and the
+nonce; the envelope (`EnvelopeAuth`) covers the packet type, `sender_id` and the payload
+digest, so a DM's `sender_id` is no longer an unsigned field. A changed key signed by the
+contact's identity key is applied, clears the in-person verification and shows the chat
+notice (D10b, `recordKeyChange`). No change.
+
+### 25.3 F-05, post or comment overwritten by another author: already closed
+Closed by V06 and §24.1. Every inbound path (`PostPacketHandler`, `CommentPacketHandler`,
+both loops in `SyncPacketHandler`) writes through `PostDao.insertPostSafely` /
+`CommentDao.insertCommentSafely`, which refuse a row whose stored author differs. In `mvp/`
+posts are stored with `INSERT OR IGNORE` and comments are not persisted. No change. Tests:
+`PostPacketHandlerTest.foreignAuthor_cannotOverwriteExistingAuthorPost_evenAfterDeletion`,
+`ReplayAndOriginP1Test.a_foreignAuthorCannotOverwriteAComment`.
+
+### 25.4 F-01 / F-02 in `mvp/`: leaf handshake policy (`NOSLOP_SEC_F01_V1`, `NOSLOP_SEC_F02_V1`)
+The KMP leaf verified the v2 signature but then acted on every handshake it saw. The bridge
+fans inbound packets out to all its leaves, so any validly signed handshake, addressed to
+anyone, saved its sender as a contact; a `USER_HANDSHAKE` for a contact with no outstanding
+request marked it accepted; and every `CONNECTION_REQUEST` was accepted and answered.
+
+`mvp/.../HandshakePolicy.kt` (`decideHandshake`, pure) now decides, and `App.kt` only applies
+the decision:
+* The handshake must be addressed to this node. `MeshClient` passes on the target the
+  signature was checked against (payload `target_user_id`, else the envelope target).
+* The signed timestamp must be within one hour of the local clock (`HANDSHAKE_MAX_SKEW_MS`).
+* A `USER_HANDSHAKE` counts only from a saved contact, and only if it echoes the
+  `pendingNonce` of the request we sent or the contact is accepted already.
+* A `CONNECTION_REQUEST` from a saved contact is answered (both sides asked). One from a
+  stranger is listed at the top of the DMs tab with Accept and dismiss; nothing is saved or
+  sent until the user accepts. The list is in memory, one row per sender, at most 20.
+* A handshake fills an empty key slot but never replaces a stored DM key. A different key
+  is reported in the status line; the user scans the contact's code again to take it.
+* A blocked sender is ignored.
+
+`verifyPacket` now checks the handshake signature over the nonce that belongs to the packet
+type (`request_nonce` for a request, `in_reply_to_nonce` for a handshake), as `app/` does.
+It used whichever was present, so a relay could relabel a signed request as a handshake and
+attach an unsigned `in_reply_to_nonce`. No wire change: senders set only one of the two.
+
+Tests: `HandshakePolicyTest` (commonTest), `PacketVerifierTest` (jvmTest).
 
 ### 25.10 F-03: what the identity key signs for a Hub web login (`NOSLOP_SEC_F03_V1`)
 
@@ -4005,63 +4057,6 @@ Tests: `HubLoginTest.onlyPublicOrEncryptedBulkTransfersMayUseTheCleartextLanRout
   such callers changed first. `mvp` iOS `raw32()` (`Platform.ios.kt`) has the same "last 32 bytes" rule for both key kinds.
 
 Tests: `CryptoKeyParsingTest`.
-
----
-
-## 25. Security sweep 2026-11-23 (ported onto 0.8.2)
-
-The sweep was run against an older snapshot (0.4.8-alpha). Each finding was checked again
-against 0.8.2-alpha; this section records what was already closed and what was changed.
-
-### 25.1 F-01, unsolicited `USER_HANDSHAKE` makes a peer trusted: `app/` already closed
-Closed by C01/D06/D07 (§23). `HandshakePacketHandler.handleUserHandshake` promotes a peer
-only from `OUTGOING_PENDING` (created only by `sendConnectionRequest`, a user action) and
-only when the v2-signed `in_reply_to_nonce` equals the stored `pendingNonce`. Rows made by
-an incoming request (`INCOMING_PENDING`), a discoverable announce or a group stub (`NONE`)
-are refused. No change. Tests: `HandshakeSecurityTest`, `PeerTrustInvariantTest`.
-
-### 25.2 F-02, unsigned and replayable handshake key: `app/` already closed
-Closed by C02/D07 and the E2 envelope. The only accepted handshake signature
-(`CryptoService.canonicalHandshakePayloadV2`) covers the X25519 key, the recipient and the
-nonce; the envelope (`EnvelopeAuth`) covers the packet type, `sender_id` and the payload
-digest, so a DM's `sender_id` is no longer an unsigned field. A changed key signed by the
-contact's identity key is applied, clears the in-person verification and shows the chat
-notice (D10b, `recordKeyChange`). No change.
-
-### 25.3 F-05, post or comment overwritten by another author: already closed
-Closed by V06 and §24.1. Every inbound path (`PostPacketHandler`, `CommentPacketHandler`,
-both loops in `SyncPacketHandler`) writes through `PostDao.insertPostSafely` /
-`CommentDao.insertCommentSafely`, which refuse a row whose stored author differs. In `mvp/`
-posts are stored with `INSERT OR IGNORE` and comments are not persisted. No change. Tests:
-`PostPacketHandlerTest.foreignAuthor_cannotOverwriteExistingAuthorPost_evenAfterDeletion`,
-`ReplayAndOriginP1Test.a_foreignAuthorCannotOverwriteAComment`.
-
-### 25.4 F-01 / F-02 in `mvp/`: leaf handshake policy (`NOSLOP_SEC_F01_V1`, `NOSLOP_SEC_F02_V1`)
-The KMP leaf verified the v2 signature but then acted on every handshake it saw. The bridge
-fans inbound packets out to all its leaves, so any validly signed handshake, addressed to
-anyone, saved its sender as a contact; a `USER_HANDSHAKE` for a contact with no outstanding
-request marked it accepted; and every `CONNECTION_REQUEST` was accepted and answered.
-
-`mvp/.../HandshakePolicy.kt` (`decideHandshake`, pure) now decides, and `App.kt` only applies
-the decision:
-* The handshake must be addressed to this node. `MeshClient` passes on the target the
-  signature was checked against (payload `target_user_id`, else the envelope target).
-* The signed timestamp must be within one hour of the local clock (`HANDSHAKE_MAX_SKEW_MS`).
-* A `USER_HANDSHAKE` counts only from a saved contact, and only if it echoes the
-  `pendingNonce` of the request we sent or the contact is accepted already.
-* A `CONNECTION_REQUEST` from a saved contact is answered (both sides asked). One from a
-  stranger is listed at the top of the DMs tab with Accept and dismiss; nothing is saved or
-  sent until the user accepts. The list is in memory, one row per sender, at most 20.
-* A handshake fills an empty key slot but never replaces a stored DM key. A different key
-  is reported in the status line; the user scans the contact's code again to take it.
-* A blocked sender is ignored.
-
-`verifyPacket` now checks the handshake signature over the nonce that belongs to the packet
-type (`request_nonce` for a request, `in_reply_to_nonce` for a handshake), as `app/` does.
-It used whichever was present, so a relay could relabel a signed request as a handshake and
-attach an unsigned `in_reply_to_nonce`. No wire change: senders set only one of the two.
-
-Tests: `HandshakePolicyTest` (commonTest), `PacketVerifierTest` (jvmTest).
 
 ### 25.30 Group authorisation (F-04, `NOSLOP_SEC_F04_V1`)
 The 2026-11-23 findings were written against 0.4.8. By 0.8.2 most of F-04 was already closed:
