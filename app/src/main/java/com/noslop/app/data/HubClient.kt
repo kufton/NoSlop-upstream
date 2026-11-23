@@ -33,8 +33,19 @@ import java.util.concurrent.TimeUnit
  * their member order: the envelope signature covers Gson's rendering of the payload, and org.json
  * reorders members.
  *
- * Route: the private LAN address the Hub was linked at (cleartext only where the network security
- * config allows it), else the Hub's onion on port 8080 over Tor, as before.
+ * Route: the Hub's onion on port 8080 over Tor. The private LAN address the Hub was linked at is tried
+ * first only for the bulk transfers in [LAN_COMMANDS] / [LAN_PATHS], and only where the network security
+ * config allows cleartext to it (it does not in a stock build).
+ *
+ * NOSLOP_SEC_F06_V1 — why the LAN route is that narrow. The owner signature proves the phone to the Hub;
+ * nothing proves the Hub to the phone except the route. Over Tor, only the holder of our own identity
+ * key can answer at the onion our key gives, and the stream is encrypted. `http://<lan-ip>:8080` is
+ * neither: whoever answers at that address on the network the phone happens to be on reads the request
+ * (the creator's private keys in `creator_identity_set`, DM text in `sync_push_dms`, the contact list),
+ * can replay the still-fresh signed request to the real Hub's onion and read the answer, and can answer
+ * itself (`get_mesh_peers` restores contacts as accepted; `sync_pull_dms` has the phone send DMs in the
+ * user's name). So everything that carries a secret, or whose answer the phone acts on, goes by onion
+ * only, and the onion is derived from our key here, never read from a stored or reported address.
  */
 object HubClient {
     private const val TAG = "HUB_API"
@@ -42,6 +53,20 @@ object HubClient {
     private val JSON = "application/json".toMediaType()
     private val OCTETS = "application/octet-stream".toMediaType()
     private val random = SecureRandom()
+
+    /**
+     * NOSLOP_SEC_F06_V1: the `/api/invoke` commands that may use the cleartext LAN route. Their bodies
+     * are the creator's public posts and public media, and nothing is done with the answer beyond
+     * counting what the Hub took.
+     */
+    internal val LAN_COMMANDS = setOf("creator_content_sync", "creator_media_put")
+
+    /** NOSLOP_SEC_F06_V1: as [LAN_COMMANDS], for whole paths. The backup archive is already encrypted. */
+    internal val LAN_PATHS = setOf("/api/backup/push")
+
+    /** Whether a request may leave by the cleartext LAN route (internal for tests). */
+    internal fun lanRouteAllowed(path: String, cmd: String?): Boolean =
+        if (path == "/api/invoke") cmd != null && cmd in LAN_COMMANDS else path in LAN_PATHS
 
     /** Whether the last request reached the Hub (for the Hub page). */
     @Volatile var lastReachedAt: Long = 0L
@@ -68,11 +93,11 @@ object HubClient {
 
     private data class Route(val baseUrl: String, val client: OkHttpClient)
 
-    private suspend fun routes(repo: NoSlopRepository, longTransfer: Boolean): List<Route> {
+    private suspend fun routes(repo: NoSlopRepository, longTransfer: Boolean, allowLan: Boolean): List<Route> {
         val hubStatus = repo.getAppSetting("hub_deployment_status") ?: return emptyList()
         val out = mutableListOf<Route>()
         val isLegacy = hubStatus == "Active (Legacy Connection)"
-        val lanIp = if (isLegacy) null else hubStatus.substringAfter("Active at ").trim()
+        val lanIp = if (isLegacy || !allowLan) null else hubStatus.substringAfter("Active at ").trim()
         val canCleartextLan = NoSlopRepository.isPrivateLanAddress(lanIp) && lanIp != null && try {
             android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(lanIp)
         } catch (_: Throwable) { false }
@@ -83,7 +108,9 @@ object HubClient {
                 .writeTimeout(if (longTransfer) 300 else 30, TimeUnit.SECONDS)
                 .build()))
         }
-        val onion = repo.getLocalIdentity()?.onionAddress
+        // NOSLOP_SEC_F06_V1: the onion our own key gives (the Hub holds the same identity), so the
+        // answer can only come from a holder of that key.
+        val onion = repo.getLocalIdentity()?.let { CryptoService.onionOf(it.publicKeyB64) }
         if (!onion.isNullOrBlank()) {
             val tor = if (longTransfer) HttpClientProvider.torClient.newBuilder()
                 .readTimeout(600, TimeUnit.SECONDS).writeTimeout(600, TimeUnit.SECONDS).build() else HttpClientProvider.torClient
@@ -103,8 +130,9 @@ object HubClient {
         body: ByteArray,
         contentType: okhttp3.MediaType = JSON,
         longTransfer: Boolean = false,
+        allowLan: Boolean = false,
         handle: (Response) -> T
-    ): T? = requestWith(repo, method, path, sha256Hex(body), { body.toRequestBody(contentType) }, longTransfer, handle)
+    ): T? = requestWith(repo, method, path, sha256Hex(body), { body.toRequestBody(contentType) }, longTransfer, allowLan, handle)
 
     /** As [request], for a body given by a factory (a file streamed from disk) with its SHA-256. */
     suspend fun <T> requestWith(
@@ -114,10 +142,11 @@ object HubClient {
         bodySha256Hex: String,
         bodyFactory: () -> okhttp3.RequestBody,
         longTransfer: Boolean,
+        allowLan: Boolean = false,
         handle: (Response) -> T
     ): T? = withContext(Dispatchers.IO) {
         val keys = repo.getLocalIdentity() ?: return@withContext null
-        for (route in routes(repo, longTransfer)) {
+        for (route in routes(repo, longTransfer, allowLan)) {
             try {
                 val builder = Request.Builder().url(route.baseUrl + path)
                 // A fresh signature per attempt: the nonce must never be reused.
@@ -143,7 +172,7 @@ object HubClient {
     suspend fun invoke(repo: NoSlopRepository, cmd: String, args: JsonObject = JsonObject(), longTransfer: Boolean = false): JsonObject? {
         val body = JsonObject().apply { addProperty("cmd", cmd); add("args", args) }
         val bytes = com.noslop.app.util.Json.gson.toJson(body).toByteArray(Charsets.UTF_8)
-        return request(repo, "POST", "/api/invoke", bytes, longTransfer = longTransfer) { r ->
+        return request(repo, "POST", "/api/invoke", bytes, longTransfer = longTransfer, allowLan = lanRouteAllowed("/api/invoke", cmd)) { r ->
             val text = r.body?.string().orEmpty().ifBlank { "{}" }
             try { JsonParser.parseString(text).asJsonObject } catch (_: Exception) { JsonObject() }
         }
@@ -179,7 +208,7 @@ object HubClient {
             while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
         }
         val sha = md.digest().joinToString("") { "%02x".format(it) }
-        requestWith(repo, "POST", "/api/backup/push", sha, { file.asRequestBody(OCTETS) }, longTransfer = true) { true } ?: false
+        requestWith(repo, "POST", "/api/backup/push", sha, { file.asRequestBody(OCTETS) }, longTransfer = true, allowLan = lanRouteAllowed("/api/backup/push", null)) { true } ?: false
     }
 
     fun JsonObject.str(key: String): String? = get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString

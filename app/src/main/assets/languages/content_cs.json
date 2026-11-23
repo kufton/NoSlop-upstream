@@ -1085,5 +1085,10 @@
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Žádost pro {handle} nebyla odeslána: vaše identita tvůrce už v tomto zařízení není. Obnovte ji ve Studiu přes „Obnovit identitu tvůrce“ a zkuste to znovu.",
   "Request not sent: this device has no identity yet.": "Žádost nebyla odeslána: toto zařízení zatím nemá žádnou identitu.",
   "Request not sent: {handle} is blocked on this device.": "Žádost nebyla odeslána: {handle} je v tomto zařízení zablokován.",
-  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor se nemohl připojit: jiná aplikace používá port Tor aplikace NoSlop ({port}). Zavřete tuto aplikaci nebo restartujte telefon a pak klepněte na „Opakovat“."
+  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor se nemohl připojit: jiná aplikace používá port Tor aplikace NoSlop ({port}). Zavřete tuto aplikaci nebo restartujte telefon a pak klepněte na „Opakovat“.",
+  "Sign in to your Hub?": "Přihlásit se k vašemu Hubu?",
+  "HUB ADDRESS:": "ADRESA HUBU:",
+  "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "Tímto se přihlásíte na webovou stránku Hubu na výše uvedené adrese pomocí svého klíče identity. Pokračujte pouze v případě, že jste tuto stránku otevřeli sami.",
+  "Sign in": "Přihlásit se",
+  "This login code is not from your linked Hub.": "Tento přihlašovací kód není z vašeho propojeného Hubu."
 }

@@ -31,6 +31,12 @@
     put your Hub's actual LAN address in it. That is a deliberate, scoped
     exception for one known host rather than a blanket permit for every domain.
 
+    NOSLOP_SEC_F06_V1: even then HubClient uses the LAN address only for the
+    encrypted backup upload and the creator's public posts and media. Plain
+    HTTP on a LAN neither hides the request nor proves who answers, so
+    everything else (keys, DMs, contacts, every answer the app acts on) stays
+    on the .onion route. TECHNICAL_REFERENCE 25.11.
+
     To intercept TLS with a proxy such as mitmproxy while debugging, add a
     debug-only overlay at app/src/debug/res/xml/network_security_config.xml
     that re-enables user CAs. Do not re-enable them here.

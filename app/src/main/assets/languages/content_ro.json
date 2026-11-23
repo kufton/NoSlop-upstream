@@ -1085,5 +1085,10 @@
   "Request not sent to {handle}: your creator identity is no longer on this device. Restore it in Studio with Restore Creator Identity, then try again.": "Cererea către {handle} nu a fost trimisă: identitatea ta de creator nu mai este pe acest dispozitiv. Restaureaz-o în Studio cu „Restaurează identitatea de creator”, apoi încearcă din nou.",
   "Request not sent: this device has no identity yet.": "Cererea nu a fost trimisă: acest dispozitiv nu are încă o identitate.",
   "Request not sent: {handle} is blocked on this device.": "Cererea nu a fost trimisă: {handle} este blocat pe acest dispozitiv.",
-  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor nu s-a putut conecta: o altă aplicație folosește portul Tor al NoSlop ({port}). Închide aplicația respectivă sau repornește telefonul, apoi atinge „Reîncearcă”."
+  "Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.": "Tor nu s-a putut conecta: o altă aplicație folosește portul Tor al NoSlop ({port}). Închide aplicația respectivă sau repornește telefonul, apoi atinge „Reîncearcă”.",
+  "Sign in to your Hub?": "Vă conectați la Hubul dvs.?",
+  "HUB ADDRESS:": "ADRESA HUBULUI:",
+  "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "Aceasta vă conectează la pagina web a Hubului de la adresa de mai sus cu cheia dvs. de identitate. Continuați doar dacă ați deschis chiar dvs. acea pagină.",
+  "Sign in": "Conectare",
+  "This login code is not from your linked Hub.": "Acest cod de conectare nu provine de la Hubul dvs. asociat."
 }
