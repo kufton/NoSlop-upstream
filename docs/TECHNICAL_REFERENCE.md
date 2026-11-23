@@ -4114,8 +4114,6 @@ Tests: `DmSenderPolicyTest` (commonTest).
 
 ---
 
----
-
 **Related docs**: [WIRE_PROTOCOL_REFERENCE.md](WIRE_PROTOCOL_REFERENCE.md) for
 the complete, authoritative wire-protocol detail (packet catalog, payload
 JSON shapes, signed-string formats) that supersedes §4/§5 here ·
