@@ -747,7 +747,8 @@ private class MeshUiState(private val scope: CoroutineScope) {
     val savedNodes = mutableStateListOf<MeshInvite>()      // persisted hubs, newest first (see SavedNodes)
     val contacts = mutableStateListOf<MeshContact>()       // DM contacts (in-memory for now)
     val dmLog = mutableStateListOf<DmEntry>()              // DM history this session, newest first
-    // NOSLOP_SEC_F01_V1: connection requests from people who are not contacts, waiting for Accept (session only).
+    // NOSLOP_SEC_F01_V1: connection requests from people who are not contacts, waiting for Accept.
+    // Kept across restarts by [PendingRequests] (bounded, expiring, one per sender).
     val incomingRequests = mutableStateListOf<IncomingRequest>()
     // Reactions: aggregated counts keyed "postId|emoji", plus whether *I* reacted (for the toggle/highlight).
     val reactionCounts = mutableStateMapOf<String, Int>()
@@ -871,12 +872,14 @@ private class MeshUiState(private val scope: CoroutineScope) {
                                 onionAddress = hs.fromHomeNode.takeIf { it.isNotBlank() },
                             ),
                             d.nonce,
+                            nowMillis(),
                         )
                         // Probes repeat every few seconds: one row per sender, newest first, bounded.
                         val isNew = incomingRequests.none { it.contact.nodeId == peerId }
                         incomingRequests.removeAll { it.contact.nodeId == peerId }
                         incomingRequests.add(0, request)
                         while (incomingRequests.size > MAX_INCOMING_REQUESTS) incomingRequests.removeAt(incomingRequests.lastIndex)
+                        savePendingRequests()
                         if (isNew) status = "${request.contact.handle} wants to connect — see DMs"
                     }
                     is HandshakeDecision.Accept -> {
@@ -908,6 +911,7 @@ private class MeshUiState(private val scope: CoroutineScope) {
         }
         reloadSaved()
         reloadContacts()
+        loadPendingRequests()
         // Prefill the fields with the most recent saved hub so the UI shows what auto-connect will dial.
         savedNodes.firstOrNull()?.let { host = it.host; port = it.port.toString(); viaTor = it.tor }
         // Load persisted posts so the mesh feed survives a relaunch (the store was write-only — posts were
@@ -1165,6 +1169,7 @@ private class MeshUiState(private val scope: CoroutineScope) {
         if (authorId == myId || authorId in blockedAuthors) return
         blockedAuthors.add(authorId)
         received.removeAll { it.authorId == authorId }
+        if (incomingRequests.removeAll { runCatching { NodeId.hexToAndroid(it.contact.nodeId) }.getOrNull() == authorId }) savePendingRequests()
         runCatching { MeshStoreProvider.get()?.putMeta(BLOCKED_KEY, blockedAuthors.joinToString("\n")) }
         status = "Author blocked"
     }
@@ -1183,6 +1188,7 @@ private class MeshUiState(private val scope: CoroutineScope) {
      */
     fun acceptIncomingRequest(request: IncomingRequest) {
         incomingRequests.removeAll { it.contact.nodeId == request.contact.nodeId }
+        savePendingRequests()
         val home = activeInvite?.host?.takeIf { connected }
         SavedContacts.add(request.contact); reloadContacts()
         if (home == null) { status = "Added ${request.contact.handle} — will connect when online"; return }
@@ -1197,6 +1203,19 @@ private class MeshUiState(private val scope: CoroutineScope) {
     /** The user dismissed a connection request. Nothing is sent; a later request from them is shown again. */
     fun declineIncomingRequest(request: IncomingRequest) {
         incomingRequests.removeAll { it.contact.nodeId == request.contact.nodeId }
+        savePendingRequests()
+    }
+
+    /** Restore unanswered connection requests saved before a restart (see [PendingRequests]). */
+    private fun loadPendingRequests() {
+        val blob = runCatching { MeshStoreProvider.get()?.meta(PendingRequests.META_KEY) }.getOrNull()
+        val restored = PendingRequests.decode(blob, nowMillis(), contacts.map { it.nodeId }.toSet(), blockedAuthors.toSet())
+        incomingRequests.clear(); incomingRequests.addAll(restored)
+        savePendingRequests()  // write back the pruned list so expired entries don't linger on disk
+    }
+
+    private fun savePendingRequests() {
+        runCatching { MeshStoreProvider.get()?.putMeta(PendingRequests.META_KEY, PendingRequests.encode(incomingRequests.toList())) }
     }
 
     fun removeContact(contact: MeshContact) {

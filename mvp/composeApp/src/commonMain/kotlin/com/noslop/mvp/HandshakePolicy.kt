@@ -50,8 +50,11 @@ sealed interface HandshakeDecision {
  */
 const val HANDSHAKE_MAX_SKEW_MS: Long = 60 * 60 * 1000L
 
-/** An incoming request waiting for the user's decision (kept in memory only, see [AskUser][HandshakeDecision.AskUser]). */
-data class IncomingRequest(val contact: MeshContact, val nonce: String)
+/**
+ * An incoming request waiting for the user's decision (see [AskUser][HandshakeDecision.AskUser]).
+ * Kept across restarts by [PendingRequests]; [receivedAt] (epoch ms) drives its expiry.
+ */
+data class IncomingRequest(val contact: MeshContact, val nonce: String, val receivedAt: Long = 0L)
 
 /** Upper bound on queued [IncomingRequest]s, so strangers cannot grow the list without limit. */
 const val MAX_INCOMING_REQUESTS: Int = 20

@@ -4026,7 +4026,11 @@ the decision:
   `pendingNonce` of the request we sent or the contact is accepted already.
 * A `CONNECTION_REQUEST` from a saved contact is answered (both sides asked). One from a
   stranger is listed at the top of the DMs tab with Accept and dismiss; nothing is saved or
-  sent until the user accepts. The list is in memory, one row per sender, at most 20.
+  sent until the user accepts. The list survives a restart (`PendingRequests`, appMeta key
+  `pending_connection_requests_v1`). It holds one row per sender, at most 20; a row expires after
+  7 days. On load, rows from blocked senders, from existing contacts, and malformed or future-dated
+  rows are dropped. Blocking a sender removes their row. A stored row only shows in the list;
+  nothing is sent until Accept.
 * A handshake fills an empty key slot but never replaces a stored DM key. A different key
   is reported in the status line; the user scans the contact's code again to take it.
 * A blocked sender is ignored.
@@ -4036,7 +4040,7 @@ type (`request_nonce` for a request, `in_reply_to_nonce` for a handshake), as `a
 It used whichever was present, so a relay could relabel a signed request as a handshake and
 attach an unsigned `in_reply_to_nonce`. No wire change: senders set only one of the two.
 
-Tests: `HandshakePolicyTest` (commonTest), `PacketVerifierTest` (jvmTest).
+Tests: `HandshakePolicyTest`, `PendingRequestsTest` (commonTest), `PacketVerifierTest` (jvmTest).
 
 ### 25.10 F-03: what the identity key signs for a Hub web login (`NOSLOP_SEC_F03_V1`)
 
@@ -4265,6 +4269,18 @@ key itself came from the attacker. `DmSenderPolicy.kt` (`resolveDmSender`, `open
 No wire change. The v1 fallback for 1:1 messages is kept as upstream has it; it also needs the stored key.
 
 Tests: `DmSenderPolicyTest` (commonTest).
+
+### 25.40 Owner decisions (2026-11-25)
+
+* **Old mvp leaves:** hub and bridge refuse unauthenticated links by default (§25.20).
+  `NOSLOP_ALLOW_LEGACY_LINKS=1` stays as the opt-out.
+* **Strangers' connection requests on mvp:** kept across restarts, within the limits in §25.4.
+* **A changed DM key on mvp:** the stored key is kept and the user scans the contact's code
+  again. mvp does not take a signed key change the way `app/` does (D10b). Re-scanning is
+  the stricter choice: it does not trust a key change that a stolen identity key could sign.
+* **DM plaintext mirror to the Hub:** unchanged; it is not made opt-in for now.
+* **Admin-signed group-creation proof:** a wire change, so it is left for the protocol owner
+  (`docs/SECURITY_HANDOFF_2026-11.md`).
 
 ---
 
