@@ -86,3 +86,4 @@ tmp_logs/
 *.diff
 _workspace/
 scripts/
+.claude/worktrees/
