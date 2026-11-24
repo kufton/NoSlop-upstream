@@ -11,8 +11,8 @@ Plan: `docs/NoSlop-Discovery-Mirroring-Home-HUB-Enhancement-Plan.md`. Section nu
 | Step | Code | Behaviour |
 | --- | --- | --- |
 | Opt-in | `NoSlopViewModel.setDiscoverableEnabled`, app setting `is_discoverable_enabled` | Off by default |
-| Announce (manual) | `NoSlopViewModel.broadcastDiscoverable` | `ANNOUNCE_DISCOVERABLE`, 6 hops, with avatar |
-| Announce (heartbeat) | `MeshSocialRepository.announceCreatorPresence` (presence loop, every ~60 s, 5–50 s after the personal `ANNOUNCE_PEER`) | Creator identity, 4 hops, no avatar; skipped when the Home HUB hosts the creator |
+| Announce (manual) | `NoSlopViewModel.broadcastDiscoverable` | `ANNOUNCE_DISCOVERABLE`, 6 hops, no avatar (signed form s1) |
+| Announce (heartbeat) | `MeshSocialRepository.announceCreatorPresence` (presence loop, every ~60 s, 5–50 s after the personal `ANNOUNCE_PEER`) | Creator identity, 4 hops, no avatar (s1); skipped when the Home HUB hosts the creator |
 | Relay | `GossipService` (`preservesOriginalSender`) | Forwarded with the author's own sender id and envelope signature; hops decremented |
 | Receive | `HandshakePacketHandler.handleAnnounceDiscoverable` | Verifies one of four signed-string forms (s1–s4), checks onion is key-derived, ignores timestamps > 30 min from local time, upserts a `peers` row with `isDiscoverable = true`, caches the packet as app setting `disc_packet_<key>` |
 | Share to new contact | `MeshSocialRepository.shareDiscoverableNodesWith`, called after a handshake completes | Re-sends cached announcements of untrusted creator rows (`getDiscoverablePeersList`) with 2 hops |

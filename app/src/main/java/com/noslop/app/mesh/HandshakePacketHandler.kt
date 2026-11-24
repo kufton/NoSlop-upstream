@@ -631,6 +631,9 @@ class HandshakePacketHandler(
                 if (wasOffline) {
                     repo.requestInventorySync(peer)
                     resendGroupInvitesForPeer(peer.publicKeyB64, newOnion)
+                    // NOSLOP_DISCOVERY_PRESENCE_V1: moved here from handleAnnounceDiscoverable, which no
+                    // longer treats an announcement as the peer coming back online.
+                    refreshDeletionBudgetFor(peer.handle)
                 }
             }
         }
@@ -658,10 +661,16 @@ class HandshakePacketHandler(
         val s4 = "${announcePay.authorId}|${announcePay.handle}|${announcePay.onionAddress}|${announcePay.encPublicKey}|${announcePay.isCreator}|${announcePay.timestamp}"
         val sig = announcePay.signature
         val authorId = announcePay.authorId
-        val isValid = CryptoService.verify(s1, sig, authorId) ||
-            CryptoService.verify(s2, sig, authorId) ||
-            CryptoService.verify(s3, sig, authorId) ||
-            CryptoService.verify(s4, sig, authorId)
+        // NOSLOP_DISCOVERY_SIGNED_FIELDS_V1: which form verified decides which profile fields are signed.
+        // s2 leaves out the bio; s3 and s4 leave out the fund link, avatar and bio, so a relay could fill
+        // those in (a payment link included) and the announcement would still verify.
+        val coverage = when {
+            CryptoService.verify(s1, sig, authorId) -> DiscoveryPolicy.SignedFields.ALL
+            CryptoService.verify(s2, sig, authorId) -> DiscoveryPolicy.SignedFields.NO_BIO
+            CryptoService.verify(s3, sig, authorId) || CryptoService.verify(s4, sig, authorId) -> DiscoveryPolicy.SignedFields.CORE_ONLY
+            else -> null
+        }
+        val isValid = coverage != null
         if (!isValid) {
             Logger.warn("HANDSHAKE", "Signature mismatch for ANNOUNCE_DISCOVERABLE from ${announcePay.handle}")
             return false
@@ -675,9 +684,11 @@ class HandshakePacketHandler(
             return false
         }
         
-        val isOldPacket = Math.abs(System.currentTimeMillis() - announcePay.timestamp) > 30 * 60 * 1000L
+        val now = System.currentTimeMillis()
+        val isOldPacket = Math.abs(now - announcePay.timestamp) > DiscoveryPolicy.ANNOUNCE_MAX_AGE_MS
         if (isOldPacket) return true
 
+        val signed = DiscoveryPolicy.signedProfile(announcePay, coverage!!)
         val pubBytes = Base64.decode(announcePay.authorId, Base64.DEFAULT)
         val tripcode = CryptoService.deriveTripcode(pubBytes)
         
@@ -697,36 +708,39 @@ class HandshakePacketHandler(
                 isTemporary = true,
                 isDiscoverable = true,
                 isCreator = announcePay.isCreator,
-                fundMeLink = announcePay.fundMeLink,
-                authorAvatarB64 = announcePay.authorAvatarB64,
-                bio = announcePay.bio,
-                isOnline = true,
-                lastSeenAt = System.currentTimeMillis()
+                fundMeLink = signed.fundMeLink,
+                authorAvatarB64 = signed.authorAvatarB64,
+                bio = signed.bio,
+                // NOSLOP_DISCOVERY_PRESENCE_V1: an announcement may have been relayed, so it says nothing
+                // about whether the author is reachable. lastSeenAt is when we first heard of them.
+                isOnline = false,
+                lastSeenAt = now
             )
             peerDao.insertPeer(newPeer)
-            db.appSettingDao().insertSetting(AppSetting("disc_packet_${announcePay.authorId}", packet.toJson()))
+            recordDiscoveryReceipt(announcePay.authorId, packet, now)
         } else {
-            db.appSettingDao().insertSetting(AppSetting("disc_packet_${announcePay.authorId}", packet.toJson()))
-            val cameBackOnline = !peer.isOnline
+            recordDiscoveryReceipt(announcePay.authorId, packet, now)
+            // NOSLOP_DISCOVERY_PRESENCE_V1: isOnline, lastSeenAt and the send cooldown are left alone, and a
+            // contact's group invites are not resent: direct traffic (ANNOUNCE_PEER) does both.
             peerDao.insertPeer(peer.copy(
                 handle = handleToUse,
                 onionAddress = announcePay.onionAddress,
                 isTemporary = peer.isTemporary,
                 isDiscoverable = true,
                 isCreator = announcePay.isCreator,
-                fundMeLink = announcePay.fundMeLink,
-                authorAvatarB64 = announcePay.authorAvatarB64 ?: peer.authorAvatarB64,
-                bio = announcePay.bio ?: peer.bio,
-                isOnline = true,
-                lastSeenAt = System.currentTimeMillis()
+                // NOSLOP_DISCOVERY_SIGNED_FIELDS_V1: an unsigned field keeps what we already had.
+                fundMeLink = if (coverage!!.fundLinkAndAvatar) signed.fundMeLink else peer.fundMeLink,
+                authorAvatarB64 = signed.authorAvatarB64 ?: peer.authorAvatarB64,
+                bio = signed.bio ?: peer.bio
             ))
-            if (cameBackOnline && peer.isTrusted) {
-                refreshDeletionBudgetFor(peer.handle)
-                resendGroupInvitesForPeer(announcePay.authorId, announcePay.onionAddress)
-            }
-            GossipService.recordSendSuccess(announcePay.onionAddress)
         }
         return true
+    }
+
+    /** NOSLOP_DISCOVERY_PRESENCE_V1: caches the announcement for sharing and notes when it arrived. */
+    private suspend fun recordDiscoveryReceipt(authorId: String, packet: NetworkPacket, now: Long) {
+        db.appSettingDao().insertSetting(AppSetting(DiscoveryPolicy.packetKey(authorId), packet.toJson()))
+        db.appSettingDao().insertSetting(AppSetting(DiscoveryPolicy.seenKey(authorId), now.toString()))
     }
 
     private val lastInviteResendTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
