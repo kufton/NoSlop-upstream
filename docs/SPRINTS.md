@@ -55,19 +55,19 @@ Shipped:
 Not done: a full plan-§6 subscription state machine (mirror routes, connection pending) waits for
 mirroring; the mirroring opt-in is stored but unused.
 
-## Sprint 3: versioned creator card (Phase 2, protocol slice)
+## Sprint 3: signed creator card (Phase 2, protocol slice)
 
-Needs: decisions on plan §12 items 1–3 (mirror permission model, retention numbers, canonical encoding
-and revision ordering), an ADR in `docs/migration/DECISIONS.md`, and agreement that `mvp/` follows
-(wire changes must land in both `Packets.kt` files).
+Branch `sprint-3` (stacked on `sprint-2`). Approved by Kaleb 2026-11-24: draft the ADR and implement,
+choosing the more secure option at each choice; mark open questions, don't block on them.
 
-1. `CREATOR_CARD` v1: canonical, domain-separated signed record (schema version, creator key, profile,
-   endpoint, donation URL, mirror policy, monotonic revision, issued-at, expiry) per plan §5.1.
-2. Receiver: verify, reject rollback (keep last revision), surface same-revision conflicts, bounded
-   batch/record sizes; old `ANNOUNCE_DISCOVERABLE` still accepted alongside for a compatibility window.
-3. Creator-to-creator exchange carries cards only, never posts or media (plan Phase 2 gate), with
-   bounded samples instead of full directory pushes; persist several alternative bootstrap endpoints.
-4. Wire tests in both apps, `WIRE_PROTOCOL_REFERENCE.md` update.
+Shipped (ADR-013, `NOSLOP_CREATOR_CARD_V1`, schema v21):
+1. `CREATOR_CARD`: canonical, domain-separated signature over every displayed/stored field; version 1 only;
+   7-day maximum lifetime; size and fund-link rules; monotonic revision with rollback and conflict refusal.
+2. No downgrade: a creator with a card is ignored on `ANNOUNCE_DISCOVERABLE`; payment links come only from
+   cards. Legacy links backed up and cleared by the migration (official node exempt).
+3. Senders emit cards next to the legacy announcement; relays and onward sharing re-wrap them, so a cached
+   card outlives the hour-long envelope window.
+4. Docs: ADR-013 with open questions (a)-(f), WIRE_PROTOCOL_REFERENCE entry, TECHNICAL_REFERENCE §16.64.
 
-Gate: discovery works through another reachable peer with the official node off; a replayed older card
-is rejected; no foreign post/media payloads cross a creator-to-creator link.
+Not done (later sprints): bounded creator-to-creator sample exchange and persisted alternative bootstrap
+endpoints (plan Phase 2, items 3); mirror policies beyond `none`; retiring `ANNOUNCE_DISCOVERABLE`.

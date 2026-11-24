@@ -47,12 +47,15 @@ Status: **fixed in sprint 1** (this branch), **sprint 2/3** (proposed in `docs/S
 6. **Announcements are only usable for 30 minutes** (§3 "Discovery reception", §7). The receiver ignores
    timestamps more than 30 minutes off, and the envelope check refuses `env_ts` more than an hour off, so a
    cached announcement cannot help after a longer outage. Needs a signed card with its own expiry and
-   revision. *Sprint 3* (wire change; plan §12.3).
+   revision. *Done in sprint 3*: `CREATOR_CARD` has its own lifetime (up to 7 days) and
+   relays re-wrap it, so it outlives the envelope window (ADR-013).
 7. **Signature format** (§5). Ambiguous colon-joined strings, four accepted forms, no domain separation or
-   record type. *Sprint 3* (canonical, domain-separated `CREATOR_CARD`).
+   record type. *Done in sprint 3* for cards (canonical, domain-separated `CREATOR_CARD`); the
+   legacy format is still accepted from creators without a card.
 8. **No rollback protection** (§5.1, acceptance "Mirror replays an older creator card"). A replayed
    announcement within the 30-minute window overwrites newer profile fields; there is no revision.
-   *Sprint 3*.
+   *Done in sprint 3* for cards (monotonic revision, rollback and conflict refused; legacy announcements
+   ignored once a card exists).
 9. **One `peers` row carries five concepts** (§4): identity, subscription (`isFollowing`), trusted contact,
    endpoint and discovery cache share a row, and the cache lives in untyped app settings. *Done in sprint 2* (schema v20,
    `NOSLOP_DISCOVERY_STATE_V1`). `isFollowing` also meant "they follow me" when set by a FOLLOW packet;

@@ -475,7 +475,7 @@ class MeshTransport(
             type == "CHAT_REACTION" || type == "DM_ACK"
 
         internal fun isBackgroundPresenceType(type: String) =
-            type == "ANNOUNCE_PEER" || type == "ANNOUNCE_DISCOVERABLE" || type == "USER_EXIT"
+            type == "ANNOUNCE_PEER" || type == "ANNOUNCE_DISCOVERABLE" || type == CreatorCard.TYPE || type == "USER_EXIT"
 
         /** R1: only unsolicited background presence is skipped for a peer in failure cooldown. */
         internal fun respectsPeerCooldown(type: String) = isBackgroundPresenceType(type)

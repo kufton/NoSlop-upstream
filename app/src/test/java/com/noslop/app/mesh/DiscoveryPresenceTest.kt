@@ -218,20 +218,21 @@ class DiscoveryPresenceTest {
     }
 
     @Test
-    fun e_fundLinkCoveredByTheSignature_isStored() = runBlocking<Unit> {
-        assertTrue(HandshakePacketHandler(repo, db).handleAnnounceDiscoverable(announcementWithLink("https://bob.example/give", legacyS3 = false)))
-        assertEquals("https://bob.example/give", db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
+    fun e_legacyAnnouncements_neverSetAPaymentLink_inAnySignedForm() = runBlocking<Unit> {
+        // NOSLOP_CREATOR_CARD_V1 superseded NOSLOP_DISCOVERY_SIGNED_FIELDS_V1 for the payment link: it now
+        // comes only from a verified CREATOR_CARD (ADR-013), even when the legacy form signed it.
+        val handler = HandshakePacketHandler(repo, db)
+        assertTrue(handler.handleAnnounceDiscoverable(announcementWithLink("https://bob.example/give", legacyS3 = false)))
+        assertNull(db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
+        assertTrue(handler.handleAnnounceDiscoverable(announcementWithLink("https://mallory.example/pay", legacyS3 = true)))
+        assertNull(db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
     }
 
     @Test
-    fun e_fundLinkAddedToALegacySignedAnnouncement_isIgnored() = runBlocking<Unit> {
-        val handler = HandshakePacketHandler(repo, db)
-        // A new row: the unsigned link is not taken.
-        assertTrue(handler.handleAnnounceDiscoverable(announcementWithLink("https://mallory.example/pay", legacyS3 = true)))
-        assertNull(db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
-        // An existing row keeps its signed link.
-        assertTrue(handler.handleAnnounceDiscoverable(announcementWithLink("https://bob.example/give", legacyS3 = false)))
-        assertTrue(handler.handleAnnounceDiscoverable(announcementWithLink("https://mallory.example/pay", legacyS3 = true)))
-        assertEquals("https://bob.example/give", db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
+    fun e_existingLinkIsNotChangedByALegacyAnnouncement() = runBlocking<Unit> {
+        // A current lastSeenAt: with 0 the presence heartbeat archives the row as an idle stranger first.
+        db.peerDao().insertPeer(row(lastSeenAt = System.currentTimeMillis()).copy(fundMeLink = "https://bob.example/from-a-card"))
+        assertTrue(HandshakePacketHandler(repo, db).handleAnnounceDiscoverable(announcementWithLink("https://mallory.example/pay", legacyS3 = false)))
+        assertEquals("https://bob.example/from-a-card", db.peerDao().getPeerByPublicKey(bob.publicKeyB64)!!.fundMeLink)
     }
 }

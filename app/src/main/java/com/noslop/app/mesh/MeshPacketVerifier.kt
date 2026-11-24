@@ -346,6 +346,9 @@ object MeshPacketVerifier {
             Signed(matched, sig, signer)
         }
 
+        // NOSLOP_CREATOR_CARD_V1 (ADR-013): one canonical form, shared with the handler (no copy to drift).
+        CreatorCard.TYPE -> CreatorCard.parse(packet)?.let { p -> Signed(CreatorCard.signingString(p), p.signature, p.creatorPub) }
+
         // Senders (MeshSocialRepository.broadcastIdentityUpdate / broadcastCreatorIdentityUpdate) sign
         // the encodeForSigning form; HandshakePacketHandler.handleIdentityUpdate accepts it and the older
         // pipe form (2026-10-09). This copy used to check the pipe form only, so every IDENTITY_UPDATE was
