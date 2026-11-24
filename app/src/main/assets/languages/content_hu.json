@@ -1091,5 +1091,10 @@
   "HUB ADDRESS:": "HUB CÍME:",
   "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "Ezzel a fenti címen lévő Hub weboldalra jelentkezel be a személyazonossági kulcsoddal. Csak akkor folytasd, ha azt az oldalt te magad nyitottad meg.",
   "Sign in": "Bejelentkezés",
-  "This login code is not from your linked Hub.": "Ez a bejelentkezési kód nem a társított Hubodtól származik."
+  "This login code is not from your linked Hub.": "Ez a bejelentkezési kód nem a társított Hubodtól származik.",
+  "Reachable now": "Most elérhető",
+  "Announced recently; reachability unknown": "Nemrég jelentkezett; elérhetősége ismeretlen",
+  "Cached info only; the creator may be offline": "Csak tárolt adatok; az alkotó lehet, hogy offline",
+  "Share with my new contacts": "Megosztás az új kapcsolataimmal",
+  "Off by default. When on, contacts you connect with later learn about this creator.": "Alapból kikapcsolva. Bekapcsolva a később hozzáadott kapcsolataid megtudják, hogy ez az alkotó létezik."
 }

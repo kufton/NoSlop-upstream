@@ -94,7 +94,7 @@ class DiscoveryPresenceTest {
         isDiscoverable = discoverable, lastSeenAt = lastSeenAt,
     )
 
-    private fun seen(): Long? = runBlocking { db.appSettingDao().getSetting(DiscoveryPolicy.seenKey(bob.publicKeyB64))?.toLongOrNull() }
+    private fun seen(): Long? = runBlocking { db.discoveryDao().getCache(bob.publicKeyB64)?.receivedAt }
 
     // ---------------------------------------------------------------- A. receipt is not presence
 
@@ -106,7 +106,7 @@ class DiscoveryPresenceTest {
         assertTrue(stored.isDiscoverable)
         assertFalse("an announcement says nothing about reachability", stored.isOnline)
         assertTrue(seen()!! >= before)
-        assertNotNull(db.appSettingDao().getSetting(DiscoveryPolicy.packetKey(bob.publicKeyB64)))
+        assertNotNull(db.discoveryDao().getCache(bob.publicKeyB64)?.packetJson)
     }
 
     @Test
@@ -126,7 +126,7 @@ class DiscoveryPresenceTest {
     @Test
     fun b_freshAnnouncementKeepsRow_evenWithoutDirectContact() {
         val now = 10 * day
-        val action = DiscoveryPolicy.retentionAction(row(lastSeenAt = now - 5 * day), lastAnnouncementAt = now - minute, now = now)
+        val action = DiscoveryPolicy.retentionAction(row(lastSeenAt = now - 5 * day), lastAnnouncementAt = now - minute, now = now, subscribed = false)
         assertEquals(DiscoveryPolicy.RetentionAction.KEEP, action)
     }
 
@@ -134,32 +134,36 @@ class DiscoveryPresenceTest {
     fun b_staleEntry_deletesOnlyRowsWithNoRelationship() {
         val now = 10 * day
         val stale = now - 16 * minute
-        assertEquals(DiscoveryPolicy.RetentionAction.DELETE_ROW, DiscoveryPolicy.retentionAction(row(), stale, now))
+        assertEquals(DiscoveryPolicy.RetentionAction.DELETE_ROW, DiscoveryPolicy.retentionAction(row(), stale, now, false))
         assertEquals(
             DiscoveryPolicy.RetentionAction.CLEAR_DISCOVERABLE_FLAG,
-            DiscoveryPolicy.retentionAction(row(PeerRelationship.ACCEPTED, trusted = true), stale, now)
+            DiscoveryPolicy.retentionAction(row(PeerRelationship.ACCEPTED, trusted = true), stale, now, false)
         )
-        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(following = true), stale, now))
-        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(PeerRelationship.OUTGOING_PENDING), stale, now))
-        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(PeerRelationship.INCOMING_PENDING), stale, now))
-        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(discoverable = false), stale, now))
+        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(), stale, now, subscribed = true))
+        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(PeerRelationship.OUTGOING_PENDING), stale, now, false))
+        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(PeerRelationship.INCOMING_PENDING), stale, now, false))
+        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(discoverable = false), stale, now, false))
     }
 
     @Test
     fun b_rowsFromBeforeV1_fallBackToLastSeenAt() {
         val now = 10 * day
-        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(lastSeenAt = now - minute), null, now))
-        assertEquals(DiscoveryPolicy.RetentionAction.DELETE_ROW, DiscoveryPolicy.retentionAction(row(lastSeenAt = now - 20 * minute), null, now))
+        assertEquals(DiscoveryPolicy.RetentionAction.KEEP, DiscoveryPolicy.retentionAction(row(lastSeenAt = now - minute), null, now, false))
+        assertEquals(DiscoveryPolicy.RetentionAction.DELETE_ROW, DiscoveryPolicy.retentionAction(row(lastSeenAt = now - 20 * minute), null, now, false))
     }
 
     // ---------------------------------------------------------------- C. archive
 
     @Test
-    fun c_followedCreatorIsNeverArchived() {
+    fun c_archiveNeverDeletesContactsSubscriptionsPendingOrMessages() {
         val now = 100 * day
-        assertTrue(DiscoveryPolicy.isArchivable(row(PeerRelationship.ACCEPTED, trusted = true, lastSeenAt = now - 31 * day), now))
-        assertFalse(DiscoveryPolicy.isArchivable(row(following = true, lastSeenAt = now - 365 * day), now))
-        assertFalse(DiscoveryPolicy.isArchivable(row(lastSeenAt = now - 29 * day), now))
+        val idle = now - 31 * day
+        assertTrue("an idle stranger with nothing attached", DiscoveryPolicy.isArchivable(row(lastSeenAt = idle), now, subscribed = false, hasMessages = false))
+        assertFalse("trusted contact: keys kept, no fresh TOFU", DiscoveryPolicy.isArchivable(row(PeerRelationship.ACCEPTED, trusted = true, lastSeenAt = idle), now, false, false))
+        assertFalse("followed creator", DiscoveryPolicy.isArchivable(row(lastSeenAt = now - 365 * day), now, subscribed = true, hasMessages = false))
+        assertFalse("pending request", DiscoveryPolicy.isArchivable(row(PeerRelationship.INCOMING_PENDING, lastSeenAt = idle), now, false, false))
+        assertFalse("messages are kept until the user deletes them", DiscoveryPolicy.isArchivable(row(lastSeenAt = idle), now, false, hasMessages = true))
+        assertFalse("not idle long enough", DiscoveryPolicy.isArchivable(row(lastSeenAt = now - 29 * day), now, false, false))
     }
 
     // ---------------------------------------------------------------- D. sharing cached announcements

@@ -936,7 +936,29 @@ class NoSlopRepository(val context: Context, private val db: NoSlopDatabase) {
         }
     }
 
+    /** NOSLOP_DISCOVERY_STATE_V1: the user's explicit choices for one creator (null = all off). */
+    fun observeCreatorPrefs(creatorPub: String): Flow<CreatorPrefs?> = db.discoveryDao().observePrefs(creatorPub)
+
+    /** When the last discovery announcement from [creatorPub] arrived, for the reachability label. */
+    fun observeDiscoveryCache(creatorPub: String): Flow<DiscoveryCacheEntry?> = db.discoveryDao().observeCache(creatorPub)
+
+    /**
+     * Owner decision 2026-11-24: a trusted creator's card is passed to new contacts only when the user
+     * turns this on for that creator. Off by default.
+     */
+    suspend fun setCreatorShareOnward(creatorPub: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        val dao = db.discoveryDao()
+        val current = dao.getPrefs(creatorPub) ?: CreatorPrefs(creatorPub)
+        dao.upsertPrefs(current.copy(shareOnward = enabled, updatedAt = System.currentTimeMillis()))
+    }
+
     suspend fun toggleFollowPeer(peerPub: String, follow: Boolean) {
+        // NOSLOP_DISCOVERY_STATE_V1: the subscription is the record; peers.isFollowing mirrors it for the UI.
+        if (follow) {
+            db.discoveryDao().insertSubscription(Subscription(peerPub, System.currentTimeMillis()))
+        } else {
+            db.discoveryDao().deleteSubscription(peerPub)
+        }
         peerDao.updateFollowState(peerPub, follow)
         val peer = peerDao.getPeerByPublicKey(peerPub) ?: return
         // D04: follow a creator as the identity they know us by.

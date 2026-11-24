@@ -568,6 +568,10 @@ fun ContactCardDialog(
                 }
             }
 
+            if (peer.isCreator && viewModel != null) {
+                CreatorDiscoveryControls(peer, viewModel)
+            }
+
             if (activeDonationUrl != null) {
                 com.noslop.app.ui.ArticleWebViewDialog(
                     url = activeDonationUrl!!,
@@ -852,5 +856,42 @@ fun ContactCardDialog(
                 }
             }
         )
+    }
+}
+
+/**
+ * NOSLOP_DISCOVERY_STATE_V1: on a creator's card, how reachable they are (only direct contact counts as
+ * reachable, plan §6) and, for a trusted creator, the opt-in to pass their card to new contacts
+ * (off by default, owner decision 2026-11-24).
+ */
+@Composable
+private fun CreatorDiscoveryControls(peer: Peer, viewModel: NoSlopViewModel) {
+    val cache by remember(peer.publicKeyB64) { viewModel.discoveryCache(peer.publicKeyB64) }.collectAsState(initial = null)
+    val prefs by remember(peer.publicKeyB64) { viewModel.creatorPrefs(peer.publicKeyB64) }.collectAsState(initial = null)
+    val label = when (com.noslop.app.mesh.DiscoveryPolicy.reachability(peer, cache?.receivedAt, System.currentTimeMillis())) {
+        com.noslop.app.mesh.DiscoveryPolicy.Reachability.REACHABLE -> "Reachable now".tr
+        com.noslop.app.mesh.DiscoveryPolicy.Reachability.RECENTLY_ANNOUNCED -> "Announced recently; reachability unknown".tr
+        com.noslop.app.mesh.DiscoveryPolicy.Reachability.CACHED_ONLY -> "Cached info only; the creator may be offline".tr
+    }
+    Spacer(modifier = Modifier.height(4.dp))
+    Text(label, color = TextMuted, fontSize = 12.sp, textAlign = TextAlign.Center)
+
+    if (peer.isTrusted) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Share with my new contacts".tr, color = TextLight, fontSize = 14.sp)
+                Text(
+                    "Off by default. When on, contacts you connect with later learn about this creator.".tr,
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+            Switch(
+                checked = prefs?.shareOnward == true,
+                onCheckedChange = { viewModel.setCreatorShareOnward(peer.publicKeyB64, it) },
+                colors = SwitchDefaults.colors(checkedThumbColor = AccentGreen, checkedTrackColor = AccentGreen.copy(alpha = 0.4f))
+            )
+        }
     }
 }
