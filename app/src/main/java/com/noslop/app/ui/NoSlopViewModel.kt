@@ -3596,6 +3596,10 @@ fun toggleAggregator() {
             // Use GossipService to broadcast this packet across the mesh
             com.noslop.app.mesh.GossipService.broadcast(packet)
             Logger.info("DISCOVERABLE", "Broadcasted ANNOUNCE_DISCOVERABLE (creator=\$isCreator, hops=6)")
+            // NOSLOP_CREATOR_CARD_V1 (ADR-013): the signed card, next to the legacy announcement.
+            if (isCreator) {
+                repository.broadcastCreatorCard(identity, handle, burnableAddress, link, creatorBio, force = true, hops = 6)
+            }
         }
     }
 

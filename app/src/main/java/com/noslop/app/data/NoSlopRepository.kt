@@ -2766,6 +2766,11 @@ class NoSlopRepository(val context: Context, private val db: NoSlopDatabase) {
 
     suspend fun shareDiscoverableNodesWith(peer: Peer) = meshSocialRepository.shareDiscoverableNodesWith(peer)
 
+    /** NOSLOP_CREATOR_CARD_V1: see [MeshSocialRepository.broadcastCreatorCard]. */
+    suspend fun broadcastCreatorCard(
+        keys: CryptoService.IdentityKeys, handle: String, onionAddress: String, fundLink: String?, bio: String?, force: Boolean, hops: Int,
+    ): Boolean = meshSocialRepository.broadcastCreatorCard(keys, handle, onionAddress, fundLink, bio, force, hops)
+
     suspend fun requestDmSync(peer: Peer) = meshSocialRepository.requestDmSync(peer)
     suspend fun requestAllPeersDmSync() = meshSocialRepository.requestAllPeersDmSync()
     fun flushOutboxForPeer(peerPub: String, onionAddress: String, force: Boolean = false) =

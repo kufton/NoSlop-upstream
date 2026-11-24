@@ -27,6 +27,7 @@ class MeshPacketHandler(
     private val reaction = ReactionPacketHandler(repo, db)
     private val dm = DmPacketHandler(repo, db)
     private val handshake = HandshakePacketHandler(repo, db)
+    private val creatorCards = CreatorCardHandler(repo, db) // NOSLOP_CREATOR_CARD_V1
     private val media = MediaPacketHandler(repo, db)
 
     /**
@@ -81,6 +82,7 @@ class MeshPacketHandler(
             "DM_SYNC_REQUEST" -> dm.handleDmSyncRequest(packet, localKeys)
             "ANNOUNCE_PEER" -> handshake.handleAnnouncePeer(packet)
             "ANNOUNCE_DISCOVERABLE" -> handshake.handleAnnounceDiscoverable(packet)
+            CreatorCard.TYPE -> creatorCards.handle(packet)
             "CHAT_REACTION" -> reaction.handleChatReaction(packet)
             "COMMENT_REACTION" -> reaction.handleCommentReaction(packet)
             "IDENTITY_UPDATE" -> handshake.handleIdentityUpdate(packet)

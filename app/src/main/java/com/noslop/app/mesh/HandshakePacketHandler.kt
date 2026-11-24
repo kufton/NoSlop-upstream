@@ -688,6 +688,13 @@ class HandshakePacketHandler(
         val isOldPacket = Math.abs(now - announcePay.timestamp) > DiscoveryPolicy.ANNOUNCE_MAX_AGE_MS
         if (isOldPacket) return true
 
+        // NOSLOP_CREATOR_CARD_V1 (ADR-013, no downgrade): once a creator has a verified signed card, the
+        // legacy announcement changes nothing about them.
+        if (db.discoveryDao().getCard(announcePay.authorId) != null) {
+            Logger.debug("HANDSHAKE", "Ignoring ANNOUNCE_DISCOVERABLE from ${announcePay.handle}: a signed creator card is on record")
+            return true
+        }
+
         val signed = DiscoveryPolicy.signedProfile(announcePay, coverage!!)
         val pubBytes = Base64.decode(announcePay.authorId, Base64.DEFAULT)
         val tripcode = CryptoService.deriveTripcode(pubBytes)
@@ -708,7 +715,8 @@ class HandshakePacketHandler(
                 isTemporary = true,
                 isDiscoverable = true,
                 isCreator = announcePay.isCreator,
-                fundMeLink = signed.fundMeLink,
+                // NOSLOP_CREATOR_CARD_V1: a payment link comes only from a verified CREATOR_CARD.
+                fundMeLink = null,
                 authorAvatarB64 = signed.authorAvatarB64,
                 bio = signed.bio,
                 // NOSLOP_DISCOVERY_PRESENCE_V1: an announcement may have been relayed, so it says nothing
@@ -728,8 +736,9 @@ class HandshakePacketHandler(
                 isTemporary = peer.isTemporary,
                 isDiscoverable = true,
                 isCreator = announcePay.isCreator,
-                // NOSLOP_DISCOVERY_SIGNED_FIELDS_V1: an unsigned field keeps what we already had.
-                fundMeLink = if (coverage!!.fundLinkAndAvatar) signed.fundMeLink else peer.fundMeLink,
+                // NOSLOP_CREATOR_CARD_V1: a payment link comes only from a verified CREATOR_CARD, so the legacy
+                // announcement never changes it (it used to, when its signed form covered the link).
+                fundMeLink = peer.fundMeLink,
                 authorAvatarB64 = signed.authorAvatarB64 ?: peer.authorAvatarB64,
                 bio = signed.bio ?: peer.bio
             ))

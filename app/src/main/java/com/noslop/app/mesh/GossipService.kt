@@ -16,6 +16,8 @@ object GossipService {
     private val senderRateLimits = ConcurrentHashMap<String, MutableList<Long>>()
     // P1-6: Dedicated rate limits for unauthenticated/untrusted lifecycle announcements (max 5 per 60s)
     private val announcementRateLimits = ConcurrentHashMap<String, MutableList<Long>>()
+    /** NOSLOP_CREATOR_CARD_V1: cards are re-wrapped by relays, so one sender may pass on several at once. */
+    private val creatorCardRateLimits = ConcurrentHashMap<String, MutableList<Long>>()
     // Dedicated rate limits for unauthenticated directed DMs (max 10 per 60s per sender, 30 per 60s globally)
     private val dmRateLimits = ConcurrentHashMap<String, MutableList<Long>>()
     @Volatile private var globalUntrustedDmCount = 0
@@ -270,6 +272,7 @@ object GossipService {
         processedPacketIds.clear()
         senderRateLimits.clear()
         announcementRateLimits.clear()
+        creatorCardRateLimits.clear()
         dmRateLimits.clear()
         globalUntrustedDmCount = 0
         globalUntrustedDmWindowStart = 0L
@@ -403,6 +406,7 @@ object GossipService {
 
         pruneRateMap(senderRateLimits, now, 10_000L)
         pruneRateMap(announcementRateLimits, now, 60_000L)
+        pruneRateMap(creatorCardRateLimits, now, 60_000L)
         pruneRateMap(dmRateLimits, now, 60_000L)
 
         for (senderId in firewallBuffer.keys.toList()) {
@@ -562,7 +566,10 @@ object GossipService {
         val isGroupControl = packet.type == "GROUP_INVITE" || packet.type == "GROUP_UPDATE" || packet.type == "GROUP_DELETE" || packet.type == "GROUP_QUERY" || packet.type == "GROUP_SYNC"
         val isConnectionPacket = packet.type == "CONNECTION_REQUEST" || packet.type == "USER_HANDSHAKE" || packet.type == "CONNECTION_REJECTED" || packet.type == "ANNOUNCE_PEER" || isGroupControl
         val isMediaRelayPacket = packet.type.startsWith("MEDIA_") // ALL media packets bypass strict trust firewall
-        val isDiscoverable = packet.type == "ANNOUNCE_DISCOVERABLE"
+        val isCreatorCard = packet.type == CreatorCard.TYPE
+        // NOSLOP_CREATOR_CARD_V1: a card is public, self-authenticating metadata, so it passes the trust
+        // firewall like ANNOUNCE_DISCOVERABLE (and is verified before relay by MeshPacketVerifier).
+        val isDiscoverable = packet.type == "ANNOUNCE_DISCOVERABLE" || isCreatorCard
         val isIdentityUpdate = packet.type == "IDENTITY_UPDATE" || packet.type == "USER_EXIT" || packet.type == "PEER_REMOVED"
         val isDeletePacket = packet.type == "DELETE_POST" || packet.type == "DELETE_COMMENT"
         val isFollowPacket = packet.type == "FOLLOW" || packet.type == "UNFOLLOW"
@@ -597,7 +604,12 @@ object GossipService {
         }
 
         // Dedicated rate limit for unauthenticated announcements, follows, & identity updates (5 per 60s per sender)
-        if (isDiscoverable || isIdentityUpdate || isFollowPacket) {
+        if (isCreatorCard) {
+            if (checkRate(creatorCardRateLimits, senderId, System.currentTimeMillis(), 60_000L, 20) != RateCheck.OK) {
+                Logger.warn("FIREWALL", "Creator card rate limit (20/60s) exceeded for $senderId. Dropping $packetId.")
+                return false
+            }
+        } else if (isDiscoverable || isIdentityUpdate || isFollowPacket) {
             if (checkRate(announcementRateLimits, senderId, System.currentTimeMillis(), 60_000L, 5) != RateCheck.OK) {
                 Logger.warn("FIREWALL", "Announcement rate limit (5/60s) exceeded for $senderId. Dropping ${packet.type} $packetId.")
                 return false
@@ -1103,7 +1115,7 @@ object GossipService {
         
         // Only unsolicited background presence announcements skip peers in cooldown.
         // User posts, comments, reactions, votes, edits, deletes, and sync requests must always broadcast.
-        val isPresenceAnnounce = packet.type == "ANNOUNCE_PEER" || packet.type == "ANNOUNCE_DISCOVERABLE"
+        val isPresenceAnnounce = packet.type == "ANNOUNCE_PEER" || packet.type == "ANNOUNCE_DISCOVERABLE" || packet.type == CreatorCard.TYPE
 
         for (peer in targetPeers) {
             if (isPresenceAnnounce && isPeerInCooldown(peer.onionAddress)) {

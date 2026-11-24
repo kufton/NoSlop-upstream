@@ -105,6 +105,9 @@ class MeshSocialRepository(
     internal var outboxClock: () -> Long = { System.currentTimeMillis() }
 
     companion object {
+        /** NOSLOP_CREATOR_CARD_V1: the heartbeat resends an unchanged card at most this often. */
+        const val CREATOR_CARD_RESEND_MS = 6 * 60 * 60 * 1000L
+
         /**
          * D10b fix 2: whether the inactive-discoverable clean-up may delete this row: only a node we
          * merely saw announce itself. A pending request (either way) or a followed creator stays; the
@@ -693,6 +696,56 @@ class MeshSocialRepository(
                 signature = sig
             )
         )
+        // NOSLOP_CREATOR_CARD_V1: the signed card goes out next to the legacy announcement (ADR-013 §7).
+        if (isCreator) {
+            broadcastCreatorCard(keys, creator.handle, creatorAddress, link, creator.bio, force = false, hops = 4)
+        }
+    }
+
+    /**
+     * NOSLOP_CREATOR_CARD_V1 (ADR-013): signs and broadcasts a CREATOR_CARD for [keys]. Sent when [force]d
+     * (the user's manual broadcast) or when the content changed or the last card is over
+     * [CREATOR_CARD_RESEND_MS] old, so the minute heartbeat does not flood the mesh. The revision is saved
+     * before sending so it always increases, even across restarts. A fund link that receivers would
+     * refuse (not https://) is left out rather than invalidating the card. Returns whether one was sent.
+     */
+    internal suspend fun broadcastCreatorCard(
+        keys: CryptoService.IdentityKeys,
+        handle: String,
+        onionAddress: String,
+        fundLink: String?,
+        bio: String?,
+        force: Boolean,
+        hops: Int,
+    ): Boolean {
+        val settings = db.appSettingDao()
+        val now = System.currentTimeMillis()
+        val link = fundLink?.trim()?.takeIf { it.isNotEmpty() }?.let { candidate ->
+            if (com.noslop.app.mesh.CreatorCard.isAcceptableFundLink(candidate)) candidate else {
+                Logger.warn(TAG, "Creator card: fund link is not an https:// link; sent without it")
+                null
+            }
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(CryptoService.encodeForSigning(handle, onionAddress, link, bio).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val sentKey = "creator_card_sent_${keys.publicKeyB64}"
+        val lastSent = settings.getSetting(sentKey)?.split("|")
+        val lastSentAt = lastSent?.getOrNull(1)?.toLongOrNull()
+        if (!force && lastSent?.getOrNull(0) == digest && lastSentAt != null && now - lastSentAt < CREATOR_CARD_RESEND_MS) return false
+
+        val revisionKey = "creator_card_revision_${keys.publicKeyB64}"
+        val revision = com.noslop.app.mesh.CreatorCard.nextRevision(settings.getSetting(revisionKey)?.toLongOrNull(), now)
+        settings.insertSetting(AppSetting(revisionKey, revision.toString()))
+        val card = com.noslop.app.mesh.CreatorCard.create(keys, handle, onionAddress, link, null, bio, revision, now)
+        com.noslop.app.mesh.GossipService.broadcast(
+            com.noslop.app.mesh.NetworkPacket(
+                id = UUID.randomUUID().toString(), hops = hops, senderId = keys.publicKeyB64,
+                type = com.noslop.app.mesh.CreatorCard.TYPE, payload = com.noslop.app.util.Json.gson.toJsonTree(card)
+            )
+        )
+        settings.insertSetting(AppSetting(sentKey, "$digest|$now"))
+        return true
     }
 
     /** Stops the background presence loop and any pending-request probing (Round A2). */
@@ -1612,11 +1665,25 @@ class MeshSocialRepository(
         val optedIn = discovery.shareOnwardKeys().toHashSet()
         val candidates = peerDao.getAllPeersList().filter {
             it.publicKeyB64 != targetPeer.publicKeyB64 &&
-                (it.isDiscoverable || it.isTrusted) &&
+                (it.isDiscoverable || it.isTrusted || it.isCreator) &&
                 DiscoveryPolicy.mayShareOnward(it, shareOnward = it.publicKeyB64 in optedIn)
         }
         val now = System.currentTimeMillis()
+        // NOSLOP_CREATOR_CARD_V1 (ADR-013): a signed card authenticates itself, so it travels in our own
+        // envelope, as the identity this contact knows (D04), and stays shareable for its whole lifetime.
+        val ourPub = identityRouter.forPeer(targetPeer.publicKeyB64, targetPeer)?.keys?.publicKeyB64
         for (node in candidates) {
+            val card = discovery.getCard(node.publicKeyB64)
+            if (card != null && card.expiresAt > now && ourPub != null) {
+                dispatchPacket(
+                    targetPeer.onionAddress,
+                    com.noslop.app.mesh.NetworkPacket(
+                        id = UUID.randomUUID().toString(), hops = DiscoveryPolicy.SHARE_HOPS, senderId = ourPub,
+                        type = com.noslop.app.mesh.CreatorCard.TYPE,
+                        payload = com.noslop.app.util.Json.gson.fromJson(card.cardJson, com.google.gson.JsonElement::class.java)
+                    )
+                )
+            }
             val cached = discovery.getCache(node.publicKeyB64) ?: continue
             try {
                 val originalPacket = com.noslop.app.mesh.NetworkPacket.fromJson(cached.packetJson)

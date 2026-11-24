@@ -556,7 +556,9 @@ object CreatorIdentityArchive {
         isTemporary = o.optBoolean("isTemporary", true),
         isDiscoverable = o.optBoolean("isDiscoverable", false),
         isCreator = o.optBoolean("isCreator", false),
-        fundMeLink = optNullableString(o, "fundMeLink"),
+        // NOSLOP_CREATOR_CARD_V1: a payment link is shown only from a verified signed card, and the archive
+        // carries no cards, so restored links are dropped (the official node's link is a constant in the app).
+        fundMeLink = optNullableString(o, "fundMeLink")?.takeIf { o.getString("publicKeyB64") == NoSlopRepository.OFFICIAL_CREATOR_PUBKEY },
         bio = optNullableString(o, "bio"),
         isFollowing = o.optBoolean("isFollowing", false),
         relationship = o.optString("relationship", PeerRelationship.NONE),
