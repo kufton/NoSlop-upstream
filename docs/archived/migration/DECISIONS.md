@@ -73,3 +73,59 @@ Append-only. Each ADR records a binding choice and *why*, so it isn't re-litigat
 - **Decision:** Add a challenge-response to link-up without changing the first line. After `<nodeId>\n` each end sends `NOSLOP_LINK_V1 CHALLENGE <64 hex nonce>` and answers the peer's challenge with `NOSLOP_LINK_V1 PROOF <base64 signature>`, where the signature is Ed25519 by the node's identity key over `encodeForSigning("noslop-link-v1", peerNonce, ownNodeId, peerNodeId)`. A node with no identity key answers `NOSLOP_LINK_V1 DECLINE`. The control lines are plain text, not JSON: a node built before this parses each line after the id as a packet and skips what does not parse, so it never sees them, whereas a JSON packet of an unknown type would be flooded by an older hub. Policy is per transport (`requireLinkAuth`): hubs and bridges require proof; leaves accept an older hub that offers none. Only a proven newcomer may replace an existing link with the same id.
 - **Compatibility:** The Android app and the Android wire protocol are untouched (Android peers use the handshake-less mode). A current leaf links to an older hub. **An older leaf does not link to a current hub or bridge** unless the operator sets `NOSLOP_ALLOW_LEGACY_LINKS=1`; that is the one break, and it is the point of the change, because accepting unproven leaves is the vulnerability.
 - **Consequences:** A link id on a current hub or bridge is a proven key, so directed delivery, the bridge backlog and `DIAL_PEER` can rely on it. The exchange does not encrypt or bind the stream; protection against an on-path attacker still comes from Tor. Leaves remain open to an impostor hub that pretends to predate the handshake until `MeshClient` is switched to `requireLinkAuth = true`, which should happen once no older hubs remain. Details: TECHNICAL_REFERENCE.md §25.20, WIRE_PROTOCOL_REFERENCE.md §9.
+
+## ADR-013 — Signed CREATOR_CARD record for creator discovery (discovery plan Phase 2)
+- **Status:** Accepted for implementation (2026-11-24, Kaleb via supervisor: "choose the more secure
+  option at each choice"). Open owner questions below are marked **[OPEN]** and do not block.
+- **Context:** Creator discovery rides on `ANNOUNCE_DISCOVERABLE`: colon-joined signed strings in four
+  accepted forms, no record type or domain separation, a 30-minute freshness window, no revision, and
+  relays that must keep the author's envelope. Older forms leave the fund (payment) link, avatar and bio
+  unsigned (TECHNICAL_REFERENCE §16.61). A cached announcement is useless after 30 minutes, so discovery
+  cannot survive an outage (plan §3, §7), and a replay inside the window rolls profile fields back.
+- **Decision:** add a new packet type `CREATOR_CARD` whose payload is a self-contained, creator-signed
+  record:
+  1. **Fields** (`CreatorCardPayload`): `v` (=1), `creator_pub`, `handle`, `onion_address`,
+     `enc_public_key`, `is_creator`, `fund_link`, `avatar_b64`, `bio`, `mirror_policy`, `revision`,
+     `issued_at`, `expires_at`, `signature`. Absent optional fields are sent as empty strings.
+  2. **Signature:** Ed25519 by `creator_pub` over
+     `encodeForSigning("noslop-creator-card-v1", v, creator_pub, handle, onion_address, enc_public_key,
+     is_creator, fund_link, avatar_b64, bio, mirror_policy, revision, issued_at, expires_at)`.
+     Length-prefixed and domain-separated; it covers **every field that is displayed or stored**.
+  3. **Validation** (receiver, before anything is stored): `v == 1` (any other version is refused, no
+     fallback); signature valid; onion derived from `creator_pub`; `issued_at` at most 10 minutes in the
+     future; `expires_at` in the future and at most 7 days after `issued_at`; size bounds (handle 64,
+     bio 1,000, fund link 512 chars and `https://` only, avatar 96 KiB base64, mirror policy one of
+     `none`); a creator card names a creator, so `is_creator` must be true.
+  4. **Replay / rollback:** `revision` is a strictly increasing number per creator (senders use
+     `max(last + 1, issued_at)`). The receiver keeps the highest verified revision per creator and refuses
+     anything lower. The same revision with different content is a conflict: the stored card is kept and
+     the conflict is logged. Revisions are kept after a card expires, so an old card cannot come back.
+  5. **No downgrade:** once a creator has a verified card, `ANNOUNCE_DISCOVERABLE` from that creator no
+     longer changes anything about them. Payment links come **only** from a verified card:
+     `ANNOUNCE_DISCOVERABLE` never sets or changes `fundMeLink` again, in any signed form. Links already
+     stored from legacy announcements are backed up (`legacy_fund_link_<key>`) and cleared by
+     `MIGRATION_20_21`, and links restored from a creator-identity archive are dropped. The official node's
+     link is a constant in the app and stays. The newest card is authoritative: an empty `fund_link`
+     clears the link.
+  6. **Relay and sharing:** the card authenticates itself, so a relay re-stamps the envelope as itself
+     (unlike `ANNOUNCE_DISCOVERABLE`, it is not in `preservesOriginalSender`). That lets a cached card be
+     shared after the author's envelope would have gone stale; the card's own `expires_at` bounds it.
+     Sharing onward follows the sprint-2 policy (`DiscoveryPolicy.mayShareOnward`: untrusted creators yes,
+     trusted only with the per-creator opt-in). Cards get their own rate limit (20 per minute per sender),
+     since one relay may pass on several.
+  7. **Senders** emit `CREATOR_CARD` next to `ANNOUNCE_DISCOVERABLE` (manual broadcast and the creator
+     presence heartbeat) during a compatibility window, so builds without this change still discover.
+- **Compatibility:** additive. Older Android builds ignore the unknown type (and older relays forward it
+  within the hop limit, as any unknown type). `mvp/` implements no creator discovery, so it has no
+  `CREATOR_CARD` counterpart; if it ever does, it must implement this record exactly.
+- **Consequences:** discovery survives outages for up to the card lifetime; payment links are always
+  creator-signed; rollback is refused. Cost: one extra packet per manual announcement and at most one per 6 hours from the heartbeat
+  (or on change), and a `creator_cards` table (schema v21). Code: `mesh/CreatorCard.kt`,
+  `mesh/CreatorCardHandler.kt`; TECHNICAL_REFERENCE §16.64; WIRE_PROTOCOL_REFERENCE `CREATOR_CARD`.
+- **[OPEN] owner questions:** (a) card lifetime: 7 days chosen as conservative, needs a measured value;
+  (b) `mirror_policy` values beyond `none` (public permission vs named mirrors, plan §12.1);
+  (c) when to stop sending `ANNOUNCE_DISCOVERABLE` and refuse it entirely; (d) creator key rotation and
+  burnable-identity continuity (plan §12.7); (e) clearing legacy payment links hides every current
+  creator's donation button until that creator runs a build that sends cards; chosen as the secure
+  default, reversible from the `legacy_fund_link_` backups; (f) the card does not carry an avatar yet
+  (senders omit it, as they already did in `ANNOUNCE_DISCOVERABLE`); an avatar hash plus fetch could come later.

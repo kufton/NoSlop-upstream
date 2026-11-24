@@ -2,7 +2,7 @@
 
 **Scope**: This document is a purely technical reference for the NoSlop
 Android application as it exists in the codebase (`com.noslop.app`,
-versionName `0.8.2-alpha`, Room schema version 20 — see §10, compileSdk 37.1,
+versionName `0.8.2-alpha`, Room schema version 21 — see §10, compileSdk 37.1,
 targetSdk 36, minSdk 24). It is intended to complement — not replace — `README.md` and
 `docs/PROJECT_STATUS.md`. Where this document and those files overlap, this
 document goes deeper into implementation detail (file paths, function names,
@@ -1297,7 +1297,7 @@ the ephemeral onion with the identity-derived one.
 
 ---
 
-## 10. Data Model (Room, version 20)
+## 10. Data Model (Room, version 21)
 
 | Entity / Table | Primary Key | Notable Fields | Indices |
 |---|---|---|---|
@@ -1337,7 +1337,7 @@ keys: `requested_identity_<pub>` (identity a pending requester addressed),
 `contact_identity_<pub>` (bound only on accept), `declined_request_<pub>`
 (nonce of a request the user declined).
 
-Database migrations (`MIGRATION_1_2` through `MIGRATION_19_20`) safely preserve data across schema updates. `MIGRATION_19_20` added `subscriptions`, `followers`, `creator_prefs` and `discovery_cache` (§16.62, `Migration19To20Test`). `MIGRATION_15_16` added `group_chats.revision`; `MIGRATION_16_17` added `peers.relationship`, `pendingNonce`, `pendingEncKey`; `MIGRATION_17_18` added `chat_messages.isLegacy` and `deliveryStatus`; `MIGRATION_18_19` added `peers.verifiedFingerprint` and the `media_owner` table (back-filled from all existing attachments), forced burnable-identity contacts to `isTemporary = 1` and re-derived `isTrusted` from `relationship` (`Migration18To19Test`). `MIGRATION_12_13` introduced `pending_group_messages` and Keystore message encryption, `MIGRATION_13_14` re-encrypted legacy group messages with mandatory AAD binding (`$groupId|$msgId`), and `MIGRATION_14_15` added `bannedMembersJson` to `group_chats` for decentralized group moderation.
+Database migrations (`MIGRATION_1_2` through `MIGRATION_20_21`) safely preserve data across schema updates. `MIGRATION_20_21` added `creator_cards` and backed up then cleared legacy payment links (§16.64, `Migration20To21Test`). `MIGRATION_19_20` added `subscriptions`, `followers`, `creator_prefs` and `discovery_cache` (§16.62, `Migration19To20Test`). `MIGRATION_15_16` added `group_chats.revision`; `MIGRATION_16_17` added `peers.relationship`, `pendingNonce`, `pendingEncKey`; `MIGRATION_17_18` added `chat_messages.isLegacy` and `deliveryStatus`; `MIGRATION_18_19` added `peers.verifiedFingerprint` and the `media_owner` table (back-filled from all existing attachments), forced burnable-identity contacts to `isTemporary = 1` and re-derived `isTrusted` from `relationship` (`Migration18To19Test`). `MIGRATION_12_13` introduced `pending_group_messages` and Keystore message encryption, `MIGRATION_13_14` re-encrypted legacy group messages with mandatory AAD binding (`$groupId|$msgId`), and `MIGRATION_14_15` added `bannedMembersJson` to `group_chats` for decentralized group moderation.
 
 ---
 
@@ -3169,6 +3169,33 @@ with its messages. Deleting a trusted contact's keys forces a fresh trust-on-fir
 appears, which is an impersonation risk, and there is no message-retention setting. It now deletes only a
 stranger's row with no relationship, no subscription and no stored messages
 (`DiscoveryPolicy.isArchivable`). Removing contacts and messages is left to the user.
+
+### 16.64 Signed creator cards (`NOSLOP_CREATOR_CARD_V1`, ADR-013)
+
+Built 2026-11-24, discovery plan Phase 2 (protocol slice), schema v21. Kaleb: "choose the more secure option
+at each choice". Record format: WIRE_PROTOCOL_REFERENCE `CREATOR_CARD`; decision and open questions: ADR-013
+(`docs/archived/migration/DECISIONS.md`).
+
+* **Format and checks** (`mesh/CreatorCard.kt`): one length-prefixed, domain-separated signing string over
+  every field; version 1 only; key-derived onion; 10-minute future skew; at most 7-day lifetime; size caps;
+  `https://` fund links only. `MeshPacketVerifier` uses the same `signingString`, so the relay gate and the
+  handler cannot drift.
+* **Receiving** (`mesh/CreatorCardHandler.kt`): the highest verified revision per creator is kept in
+  `creator_cards` (also after expiry); older revisions and same-revision conflicts are refused. The
+  creator's row takes handle, onion, creator flag and fund link exactly as signed (empty clears the link);
+  avatar and bio when present; an encryption key that differs from a stored one is not applied (that goes
+  through the verified key-change flow); presence is untouched.
+* **No downgrade:** after a card, `handleAnnounceDiscoverable` ignores that creator. It never sets or changes
+  `fundMeLink` (supersedes §16.61 for the link). `MIGRATION_20_21` copies existing links to
+  `legacy_fund_link_<key>` and clears them (the official node keeps its constant link); archive restore drops
+  restored links.
+* **Sending** (`MeshSocialRepository.broadcastCreatorCard`): next to `ANNOUNCE_DISCOVERABLE`, forced on the
+  manual broadcast, and from the heartbeat only when the content changed or every 6 hours. The revision is
+  persisted before sending (`creator_card_revision_<key>`).
+* **Relay and sharing:** the gossip firewall lets cards through like discovery announcements, with their
+  own limit (20/min per sender). Relays and `shareDiscoverableNodesWith` re-wrap a card in their own
+  envelope, so a cached card stays shareable for its lifetime instead of the envelope's hour.
+* **mvp:** no creator discovery there, so no counterpart.
 
 ## 17. Audit and Hardening Pass (2026-09-02)
 

@@ -486,6 +486,32 @@ onion address from the `ANNOUNCE_PEER` presence heartbeat (`onion_address`).
 | `timestamp` | Long | Epoch timestamp |
 | `signature` | String | Signature over payload (using colons `:`) |
 
+### CREATOR_CARD
+**Type:** `CREATOR_CARD` · class `CreatorCardPayload` (`mesh/CreatorCard.kt`) · ADR-013 · since 2026-11-24
+
+A creator-signed, self-contained discovery record. Relays re-stamp the envelope as themselves (it is not
+in `preservesOriginalSender`); the card's own signature and validity window authenticate it.
+
+| Field | Type | Description |
+|---|---|---|
+| `v` | Int | Record version, must be `1` (anything else is refused) |
+| `creator_pub` | String | Creator's Ed25519 public key (signer) |
+| `handle` | String | Display name, ≤ 64 chars |
+| `onion_address` | String | Must be derived from `creator_pub` |
+| `enc_public_key` | String | Creator's X25519 key |
+| `is_creator` | Boolean | Must be `true` |
+| `fund_link` | String | Donation link or `""`; `https://` with a host and no credentials, ≤ 512 chars |
+| `avatar_b64` | String | Avatar or `""`, ≤ 96 KiB |
+| `bio` | String | Bio or `""`, ≤ 1,000 chars |
+| `mirror_policy` | String | `none` (the only value defined) |
+| `revision` | Long | Strictly increasing per creator; lower = rollback (refused), equal with other content = conflict (refused) |
+| `issued_at` | Long | ms; at most 10 min in the future |
+| `expires_at` | Long | ms; in the future, at most 7 days after `issued_at` |
+| `signature` | String | Ed25519 over `encodeForSigning("noslop-creator-card-v1", v, creator_pub, handle, onion_address, enc_public_key, is_creator, fund_link, avatar_b64, bio, mirror_policy, revision, issued_at, expires_at)` (length-prefixed parts) |
+
+Once a creator has a verified card, the receiver ignores `ANNOUNCE_DISCOVERABLE` from that creator, and a
+payment link is never taken from `ANNOUNCE_DISCOVERABLE` at all.
+
 ### IDENTITY_UPDATE
 **Type:** `IDENTITY_UPDATE` · class `IdentityUpdatePayload`
 
