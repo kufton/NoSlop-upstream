@@ -435,6 +435,14 @@ class NoSlopViewModel(application: Application) : AndroidViewModel(application) 
     val followedPeers: StateFlow<List<Peer>> = repository.followedPeers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /** NOSLOP_DISCOVERY_STATE_V1: per-creator choices and discovery-cache state for the contact card. */
+    fun creatorPrefs(creatorPub: String) = repository.observeCreatorPrefs(creatorPub)
+    fun discoveryCache(creatorPub: String) = repository.observeDiscoveryCache(creatorPub)
+
+    fun setCreatorShareOnward(creatorPub: String, enabled: Boolean) {
+        viewModelScope.launch { repository.setCreatorShareOnward(creatorPub, enabled) }
+    }
+
     val groupChats: StateFlow<List<GroupChat>> = repository.groupChats
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 

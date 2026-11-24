@@ -130,7 +130,7 @@ class Migration18To19Test {
         }
 
         room = Room.databaseBuilder(context, NoSlopDatabase::class.java, dbName)
-            .addMigrations(NoSlopDatabase.MIGRATION_18_19)
+            .addMigrations(NoSlopDatabase.MIGRATION_18_19, NoSlopDatabase.MIGRATION_19_20)
             .allowMainThreadQueries()
             .build()
         val db = room!!

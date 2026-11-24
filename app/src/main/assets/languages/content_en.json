@@ -1091,5 +1091,10 @@
   "HUB ADDRESS:": "HUB ADDRESS:",
   "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.": "This signs you in to the Hub web page at the address above with your identity key. Only continue if you opened that page yourself.",
   "Sign in": "Sign in",
-  "This login code is not from your linked Hub.": "This login code is not from your linked Hub."
+  "This login code is not from your linked Hub.": "This login code is not from your linked Hub.",
+  "Reachable now": "Reachable now",
+  "Announced recently; reachability unknown": "Announced recently; reachability unknown",
+  "Cached info only; the creator may be offline": "Cached info only; the creator may be offline",
+  "Share with my new contacts": "Share with my new contacts",
+  "Off by default. When on, contacts you connect with later learn about this creator.": "Off by default. When on, contacts you connect with later learn about this creator."
 }

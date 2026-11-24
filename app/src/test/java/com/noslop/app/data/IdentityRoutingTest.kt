@@ -215,8 +215,10 @@ class IdentityRoutingTest {
     @Test
     fun aCreatorContactWithoutACreatorIdentity_getsNothingFromThePersonalIdentity() = runBlocking<Unit> {
         // Creator mode was turned off (no creator identity) but the follower's row and binding remain.
-        db.peerDao().insertPeer(row(friend, PeerRelationship.ACCEPTED, isTemporary = true))
+        // The binding goes in before the row: the presence heartbeat broadcasts on its own schedule, and a
+        // round between the two writes saw an ordinary contact and announced under the personal key (flaky).
         db.appSettingDao().insertSetting(AppSetting("contact_identity_${friend.publicKeyB64}", "burnable"))
+        db.peerDao().insertPeer(row(friend, PeerRelationship.ACCEPTED, isTemporary = true))
         sent.clear()
         assertFalse(repo.sendDirectMessage(friend.publicKeyB64, "after creator mode was turned off"))
         repo.sendTypingSignal(friend.publicKeyB64, true)

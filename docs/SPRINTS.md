@@ -36,20 +36,24 @@ or deleting user data" — covered by unit tests here; still needs a two-device 
 
 ## Sprint 2: separate subscription and discovery state (Phase 1, schema slice)
 
-Needs: Kaleb's OK for a Room schema bump (the user's database, migrated on upgrade).
+Branch `sprint-2` (stacked on `sprint-1`). Approved by Kaleb 2026-11-24, with these decisions
+("when unsure, choose the more secure option"):
+- never auto-delete trusted contacts or their keys (fresh trust-on-first-use is an impersonation risk);
+  messages follow a user retention setting, and with none they are kept until the user deletes them;
+- trusted creators are never shared onward unless the user opts in per creator; default off.
 
-1. Room migration (next version) adding a `discovery_cache` table (creator key, last verified card JSON,
-   signed timestamp, receipt time, source) to replace the `disc_packet_` / `disc_seen_` app settings, and
-   a `subscriptions` table (creator key, followed-at, mirror opt-in flag defaulting off) so following no
-   longer depends on a `peers` row surviving.
-2. Migration copies today's `isFollowing` rows into `subscriptions` and the cached packets into
-   `discovery_cache`; migration test with a v-current fixture.
-3. Subscription UI states from plan §6 (subscribed; original reachability unknown; original reachable;
-   cached content only) on the creator row and profile, through `LanguageManager` (en + hu keys).
-4. Audit and document the 30-day archive for trusted contacts (it wipes their DMs); propose, don't
-   change, a policy.
+Shipped:
+1. Room v20 (`MIGRATION_19_20`, `Migration19To20Test`): `subscriptions`, `followers`, `creator_prefs`,
+   `discovery_cache`. Nothing dropped or deleted; the old flag and app settings stay.
+2. `peers.isFollowing` meant both "I follow them" and "they follow me" (a FOLLOW packet set it on the
+   sender's row, for any named identity). FOLLOW now has to name one of our identities and goes to
+   `followers`; our Follow button writes `subscriptions`.
+3. 30-day archive keeps contacts, pending requests, followed creators and anyone with messages.
+4. Trusted creators shared onward only with `creator_prefs.shareOnward`; switch on the contact card.
+5. Reachability label on creator cards ("Reachable now" only from direct contact); en + hu strings.
 
-Gate: upgrade test keeps follows, contacts and DMs; UI never shows "online" from discovery alone.
+Not done: a full plan-§6 subscription state machine (mirror routes, connection pending) waits for
+mirroring; the mirroring opt-in is stored but unused.
 
 ## Sprint 3: versioned creator card (Phase 2, protocol slice)
 

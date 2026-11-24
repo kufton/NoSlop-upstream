@@ -42,8 +42,8 @@ Status: **fixed in sprint 1** (this branch), **sprint 2/3** (proposed in `docs/S
    fields covered by the form that verified are applied.
 5. **Trusted creators are never shared onward** (§3 "Discovery selection"). `getDiscoverablePeersList` and
    `getDiscoverablePeers` both filter `isTrusted = 0`, so once you accept a creator you stop passing its
-   card to new contacts. *Open*; whether that is intended (privacy of the contact graph, §4) is a product
-   question. Sprint 3's creator-card exchange should settle it.
+   card to new contacts. *Decided 2026-11-24 (Kaleb), done in sprint 2*: not shared by default, only with
+   an explicit per-creator opt-in (`creator_prefs.shareOnward`).
 6. **Announcements are only usable for 30 minutes** (§3 "Discovery reception", §7). The receiver ignores
    timestamps more than 30 minutes off, and the envelope check refuses `env_ts` more than an hour off, so a
    cached announcement cannot help after a longer outage. Needs a signed card with its own expiry and
@@ -54,18 +54,20 @@ Status: **fixed in sprint 1** (this branch), **sprint 2/3** (proposed in `docs/S
    announcement within the 30-minute window overwrites newer profile fields; there is no revision.
    *Sprint 3*.
 9. **One `peers` row carries five concepts** (§4): identity, subscription (`isFollowing`), trusted contact,
-   endpoint and discovery cache share a row, and the cache lives in untyped app settings. *Sprint 2*
-   (schema).
+   endpoint and discovery cache share a row, and the cache lives in untyped app settings. *Done in sprint 2* (schema v20,
+   `NOSLOP_DISCOVERY_STATE_V1`). `isFollowing` also meant "they follow me" when set by a FOLLOW packet;
+   followers now have their own table.
 10. **30-day archive deletes trusted contacts and their DMs** (§7 "Audit the existing 30-day peer deletion
-    logic"). Followed creators are exempt from sprint 1 on; trusted contacts still are not. *Open*:
-    needs Kaleb's/Gabor's call on whether contacts should ever be auto-deleted.
+    logic"). *Decided 2026-11-24 (Kaleb), done in sprint 2*: never auto-delete trusted contacts (fresh TOFU is an
+    impersonation risk), pending requests, followed creators, or anyone with stored messages
+    (`NOSLOP_ARCHIVE_KEEPS_CONTACTS_V1`).
 11. **No creator/mirror role enforcement** (§2 rules 1–2, Phase 2). Nothing yet stops a creator node from
     replicating another creator's content because mirroring does not exist yet. *Sprint 3 onward*.
 12. **No persisted alternative bootstrap endpoints** (§2 rule 8, §7). Only the official node is seeded.
     *Sprint 3*.
 13. **Disc-packet settings were never removed.** `disc_packet_<key>` outlived its peer row. *Fixed in
-    sprint 1* for rows the presence loop deletes or archives; rows deleted from the UI still leave them
-    (harmless, small; goes away with sprint 2's table).
+    sprint 1* for rows the presence loop deletes or archives; since sprint 2 the cache is the
+    `discovery_cache` table and the old settings are only kept from the migration.
 
 ## Compatibility notes
 

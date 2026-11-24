@@ -737,10 +737,13 @@ class HandshakePacketHandler(
         return true
     }
 
-    /** NOSLOP_DISCOVERY_PRESENCE_V1: caches the announcement for sharing and notes when it arrived. */
+    /**
+     * NOSLOP_DISCOVERY_PRESENCE_V1: caches the announcement for sharing and notes when it arrived
+     * (NOSLOP_DISCOVERY_STATE_V1: in `discovery_cache`, was two app settings).
+     */
     private suspend fun recordDiscoveryReceipt(authorId: String, packet: NetworkPacket, now: Long) {
-        db.appSettingDao().insertSetting(AppSetting(DiscoveryPolicy.packetKey(authorId), packet.toJson()))
-        db.appSettingDao().insertSetting(AppSetting(DiscoveryPolicy.seenKey(authorId), now.toString()))
+        val announcedAt = packet.getAnnounceDiscoverablePayload()?.timestamp ?: return
+        db.discoveryDao().upsertCache(DiscoveryCacheEntry(authorId, packet.toJson(), announcedAt, now))
     }
 
     private val lastInviteResendTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -932,9 +935,22 @@ class HandshakePacketHandler(
             Logger.warn(TAG, "Invalid signature on FOLLOW packet from ${followPay.followerPublicKeyB64}")
             return false
         }
+        // NOSLOP_DISCOVERY_STATE_V1: a FOLLOW says the sender follows one of *our* identities. It used to
+        // set peers.isFollowing on the sender's row, the flag our own Follow button sets, and it was taken
+        // whatever identity it named. Now it must name one of ours, and it is recorded as a follower.
+        val ours = setOfNotNull(repo.getLocalIdentity()?.publicKeyB64, repo.getBurnableIdentity()?.publicKeyB64)
+        if (followPay.followedPublicKeyB64 !in ours) {
+            Logger.warn(TAG, "Ignored FOLLOW from ${followPay.followerPublicKeyB64.take(12)}: it names an identity that is not ours")
+            return false
+        }
         val isFollow = followPay.action == "follow"
-        peerDao.updateFollowState(followPay.followerPublicKeyB64, isFollow)
-        Logger.info(TAG, "Updated follow state for ${followPay.followerPublicKeyB64} to isFollowing=$isFollow")
+        val followers = db.discoveryDao()
+        if (isFollow) {
+            followers.upsertFollower(Follower(followPay.followerPublicKeyB64, followPay.followedPublicKeyB64, System.currentTimeMillis()))
+        } else {
+            followers.deleteFollower(followPay.followerPublicKeyB64, followPay.followedPublicKeyB64)
+        }
+        Logger.info(TAG, "Follower ${followPay.followerPublicKeyB64.take(12)} ${if (isFollow) "follows" else "unfollowed"} us")
         return true
     }
 

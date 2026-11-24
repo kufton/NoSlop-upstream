@@ -2,7 +2,7 @@
 
 **Scope**: This document is a purely technical reference for the NoSlop
 Android application as it exists in the codebase (`com.noslop.app`,
-versionName `0.8.2-alpha`, Room schema version 19 — see §10, compileSdk 37.1,
+versionName `0.8.2-alpha`, Room schema version 20 — see §10, compileSdk 37.1,
 targetSdk 36, minSdk 24). It is intended to complement — not replace — `README.md` and
 `docs/PROJECT_STATUS.md`. Where this document and those files overlap, this
 document goes deeper into implementation detail (file paths, function names,
@@ -1297,7 +1297,7 @@ the ephemeral onion with the identity-derived one.
 
 ---
 
-## 10. Data Model (Room, version 19)
+## 10. Data Model (Room, version 20)
 
 | Entity / Table | Primary Key | Notable Fields | Indices |
 |---|---|---|---|
@@ -1337,7 +1337,7 @@ keys: `requested_identity_<pub>` (identity a pending requester addressed),
 `contact_identity_<pub>` (bound only on accept), `declined_request_<pub>`
 (nonce of a request the user declined).
 
-Database migrations (`MIGRATION_1_2` through `MIGRATION_18_19`) safely preserve data across schema updates. `MIGRATION_15_16` added `group_chats.revision`; `MIGRATION_16_17` added `peers.relationship`, `pendingNonce`, `pendingEncKey`; `MIGRATION_17_18` added `chat_messages.isLegacy` and `deliveryStatus`; `MIGRATION_18_19` added `peers.verifiedFingerprint` and the `media_owner` table (back-filled from all existing attachments), forced burnable-identity contacts to `isTemporary = 1` and re-derived `isTrusted` from `relationship` (`Migration18To19Test`). `MIGRATION_12_13` introduced `pending_group_messages` and Keystore message encryption, `MIGRATION_13_14` re-encrypted legacy group messages with mandatory AAD binding (`$groupId|$msgId`), and `MIGRATION_14_15` added `bannedMembersJson` to `group_chats` for decentralized group moderation.
+Database migrations (`MIGRATION_1_2` through `MIGRATION_19_20`) safely preserve data across schema updates. `MIGRATION_19_20` added `subscriptions`, `followers`, `creator_prefs` and `discovery_cache` (§16.62, `Migration19To20Test`). `MIGRATION_15_16` added `group_chats.revision`; `MIGRATION_16_17` added `peers.relationship`, `pendingNonce`, `pendingEncKey`; `MIGRATION_17_18` added `chat_messages.isLegacy` and `deliveryStatus`; `MIGRATION_18_19` added `peers.verifiedFingerprint` and the `media_owner` table (back-filled from all existing attachments), forced burnable-identity contacts to `isTemporary = 1` and re-derived `isTrusted` from `relationship` (`Migration18To19Test`). `MIGRATION_12_13` introduced `pending_group_messages` and Keystore message encryption, `MIGRATION_13_14` re-encrypted legacy group messages with mandatory AAD binding (`$groupId|$msgId`), and `MIGRATION_14_15` added `bannedMembersJson` to `group_chats` for decentralized group moderation.
 
 ---
 
@@ -3137,6 +3137,38 @@ add its own fund (payment) link, avatar or bio. Now the form that verified decid
 (`DiscoveryPolicy.SignedFields`): an uncovered field is not stored on a new row, and an existing row keeps
 its previous value. Current senders sign s1 (`announceCreatorPresence`, `broadcastDiscoverable`), so their
 announcements are unaffected. Tests: `DiscoveryPresenceTest` E.
+
+### 16.62 Subscriptions, followers and the discovery cache get their own tables (`NOSLOP_DISCOVERY_STATE_V1`)
+
+Built 2026-11-24, schema v20 (`data/DiscoveryEntities.kt`, `data/Migration19To20.kt`). Discovery plan
+Phase 1, schema slice.
+
+* **Why:** `peers.isFollowing` was set both by our Follow button ("I follow them") and by a peer's FOLLOW
+  packet ("they follow me"), and `handleFollow` took a FOLLOW whatever identity it named. Since §16.60 a
+  followed row is protected from clean-up, so any peer could make its own row undeletable.
+* **`subscriptions`** (creator key, followed-at) is the record of who we follow; `toggleFollowPeer` writes
+  it and keeps `peers.isFollowing` as a mirror for the screens. Clean-up and the archive read
+  `subscriptions`, not the flag.
+* **`followers`** (follower, our followed identity, since): `handleFollow` now refuses a FOLLOW that does
+  not name our personal or creator identity, and records the follower here. It no longer touches `peers`.
+* **`creator_prefs`** (creator key, `shareOnward`, `mirrorOptIn`): explicit per-creator choices, all off when
+  absent. `shareOnward` is the owner-decided opt-in for passing a **trusted** creator's card to new contacts
+  (`DiscoveryPolicy.mayShareOnward`); untrusted discoverable creators are shared as before. Toggle on the
+  creator's contact card. `mirrorOptIn` is stored only.
+* **`discovery_cache`** (creator key, packet JSON, signed `announcedAt`, local `receivedAt`) replaces the
+  `disc_packet_` / `disc_seen_` app settings. The contact card shows reachability from it
+  (`DiscoveryPolicy.reachability`: "Reachable now" only for direct contact).
+* **Migration:** nothing dropped or deleted. `isFollowing = 1` rows are split by `isCreator` (creators to
+  `subscriptions`, others to `followers` with followed identity `""` and their flag reset), a heuristic
+  because the old flag cannot say which; the old app settings are copied and left in place.
+
+### 16.63 The inactivity archive keeps contacts and messages (`NOSLOP_ARCHIVE_KEEPS_CONTACTS_V1`)
+
+Owner decision 2026-11-24. The presence loop's 30-day archive used to delete any peer idle for 30 days,
+with its messages. Deleting a trusted contact's keys forces a fresh trust-on-first-use the next time it
+appears, which is an impersonation risk, and there is no message-retention setting. It now deletes only a
+stranger's row with no relationship, no subscription and no stored messages
+(`DiscoveryPolicy.isArchivable`). Removing contacts and messages is left to the user.
 
 ## 17. Audit and Hardening Pass (2026-09-02)
 
