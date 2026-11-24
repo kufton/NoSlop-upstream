@@ -16,7 +16,7 @@ import okhttp3.Request
 object PexelsApiClient {
 
     private const val TAG = "PEXELS_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
 
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
@@ -50,6 +50,24 @@ object PexelsApiClient {
         return fetchPhotos(url, apiKey, sourceId)
     }
 
+    /** E5s2: one page of [searchPhotos] (pages numbered from 1). */
+    suspend fun searchPhotosPage(
+        query: String,
+        page: Int,
+        apiKeyRepo: ApiKeyRepository,
+        sourceId: String = "api-pexels-photo",
+        perPage: Int = 20
+    ): SourcePage {
+        val apiKey = apiKeyRepo.getKey("pexels")
+        if (apiKey.isNullOrBlank()) {
+            Logger.debug(TAG, "No Pexels API key — skipping photo search")
+            return SourcePage.NONE
+        }
+        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+        val url = "https://api.pexels.com/v1/search?query=$encodedQuery&per_page=$perPage" + pageParam(page)
+        return fetchPhotosPage(url, apiKey, sourceId)
+    }
+
     suspend fun getPopularVideos(
         apiKeyRepo: ApiKeyRepository,
         sourceId: String = "api-pexels-video",
@@ -80,23 +98,27 @@ object PexelsApiClient {
         return fetchVideos(url, apiKey, sourceId)
     }
 
-    private fun fetchPhotos(url: String, apiKey: String, sourceId: String): List<FeedItem> {
+    private fun fetchPhotos(url: String, apiKey: String, sourceId: String): List<FeedItem> =
+        fetchPhotosPage(url, apiKey, sourceId).items
+
+    /** E5s2: [fetchPhotos], with whether Pexels has a further page. */
+    private fun fetchPhotosPage(url: String, apiKey: String, sourceId: String): SourcePage {
         return try {
             val request = Request.Builder()
                 .url(url)
                 .header("Authorization", apiKey)
-                .header("User-Agent", "NoSlop-Android/1.0")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val response = client.newCall(request).execute()
             if (!response.isSuccessful) {
                 Logger.warn(TAG, "Pexels photos returned ${response.code}")
-                return emptyList()
+                return SourcePage.failed()
             }
 
-            val body = response.body?.string() ?: return emptyList()
+            val body = response.body?.string() ?: return SourcePage.failed()
             val root = gson.fromJson(body, JsonObject::class.java)
-            val photos = root.getAsJsonArray("photos") ?: return emptyList()
+            val photos = root.getAsJsonArray("photos") ?: return SourcePage.END
 
             val items = mutableListOf<FeedItem>()
             for (element in photos) {
@@ -138,10 +160,11 @@ object PexelsApiClient {
             }
 
             Logger.info(TAG, "Pexels photos: fetched ${items.size}")
-            items
+            // Pexels names the next page in "next_page" while there is one.
+            SourcePage(items, hasMore = photos.size() > 0 && root.get("next_page")?.isJsonPrimitive == true)
         } catch (e: Exception) {
             Logger.error(TAG, "Pexels photos request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 
@@ -150,7 +173,7 @@ object PexelsApiClient {
             val request = Request.Builder()
                 .url(url)
                 .header("Authorization", apiKey)
-                .header("User-Agent", "NoSlop-Android/1.0")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val response = client.newCall(request).execute()

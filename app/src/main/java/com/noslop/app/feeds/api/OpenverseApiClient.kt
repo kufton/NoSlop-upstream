@@ -36,7 +36,7 @@ object OpenverseApiClient {
     private const val BASE_URL = "https://api.openverse.org/v1/audio/"
     private const val RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000L
 
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
     /**
@@ -69,53 +69,58 @@ object OpenverseApiClient {
         query: String,
         sourceId: String = "api-openverse-images",
         limit: Int = 20
-    ): List<FeedItem> {
-        if (query.isBlank()) return emptyList()
+    ): List<FeedItem> = searchImagesPage(query, 1, sourceId, limit).items
+
+    /** E5s2: one page of [searchImages] (pages numbered from 1). */
+    suspend fun searchImagesPage(
+        query: String,
+        page: Int,
+        sourceId: String = "api-openverse-images",
+        limit: Int = 20
+    ): SourcePage {
+        if (query.isBlank()) return SourcePage.NONE
 
         val now = System.currentTimeMillis()
         if (now < rateLimitedUntilMs) {
             Logger.info(TAG, "Skipping Openverse images — rate limited")
-            return emptyList()
+            return SourcePage.NONE
         }
 
         return try {
             val q = java.net.URLEncoder.encode(query, "UTF-8")
-            val url = "https://api.openverse.org/v1/images/?q=$q&page_size=$limit&mature=false"
+            val url = "https://api.openverse.org/v1/images/?q=$q&page_size=$limit&mature=false" + pageParam(page)
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val body = client.newCall(request).execute().use { res ->
                 if (res.code == 429) {
                     rateLimitedUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
                     Logger.warn(TAG, "Openverse rate limit (429) on images — backing off")
-                    return emptyList()
+                    return SourcePage.NONE
                 }
                 if (!res.isSuccessful) {
                     Logger.warn(TAG, "Openverse images returned ${res.code}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
                 res.body?.string()
-            } ?: return emptyList()
+            } ?: return SourcePage.failed()
 
             val root = gson.fromJson(body, JsonObject::class.java)
-            val results = root.getAsJsonArray("results") ?: return emptyList()
+            val results = root.getAsJsonArray("results") ?: return SourcePage.END
 
             val items = mutableListOf<FeedItem>()
             for (element in results) {
                 try {
                     val obj = element.asJsonObject
-                    fun str(key: String): String? =
-                        obj.get(key)?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-
-                    val id = str("id") ?: continue
-                    val imageUrl = str("url") ?: continue
-                    val title = str("title") ?: "Untitled"
-                    val creator = str("creator")
-                    val provider = str("provider") ?: str("source")
-                    val license = str("license")?.uppercase()
+                    val id = obj.str("id") ?: continue
+                    val imageUrl = obj.str("url") ?: continue
+                    val title = obj.str("title") ?: "Untitled"
+                    val creator = obj.str("creator")
+                    val provider = obj.str("provider") ?: obj.str("source")
+                    val license = obj.str("license")?.uppercase()
 
                     val excerpt = listOfNotNull(
                         license?.let { "CC $it" },
@@ -127,10 +132,10 @@ object OpenverseApiClient {
                             id = "openverse_img_$id",
                             sourceId = sourceId,
                             title = title,
-                            url = str("foreign_landing_url") ?: imageUrl,
+                            url = obj.str("foreign_landing_url") ?: imageUrl,
                             author = creator,
                             excerpt = excerpt.ifBlank { null },
-                            thumbnailUrl = str("thumbnail") ?: imageUrl,
+                            thumbnailUrl = obj.str("thumbnail") ?: imageUrl,
                             publishedAt = UNDATED,
                             // --- NOSLOP_TOR_GATE_UI_V1 --- on low, serve the
                             // Openverse-rendered thumbnail rather than the
@@ -138,7 +143,7 @@ object OpenverseApiClient {
                             mediaUrl = if (
                                 (try { com.noslop.app.NoSlopApp.repository.mediaSettingsFlow.value.imageQuality }
                                  catch (_: Exception) { "high" }) == "low"
-                            ) (str("thumbnail") ?: imageUrl) else imageUrl,
+                            ) (obj.str("thumbnail") ?: imageUrl) else imageUrl,
                             mediaType = "image",
                             apiSource = "openverse"
                         )
@@ -148,11 +153,11 @@ object OpenverseApiClient {
                 }
             }
 
-            Logger.info(TAG, "Openverse images: fetched ${items.size} for '$query'")
-            items
+            Logger.info(TAG, "Openverse images: fetched ${items.size} for '${Logger.redact(query)}'" + pageSuffix(page))
+            SourcePage(items, hasMore = results.size() > 0 && page < (root.intField("page_count") ?: page))
         } catch (e: Exception) {
             Logger.error(TAG, "Openverse image request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 
@@ -160,40 +165,48 @@ object OpenverseApiClient {
         query: String,
         sourceId: String = "api-openverse-audio",
         limit: Int = 20
-    ): List<FeedItem> {
+    ): List<FeedItem> = searchAudioPage(query, 1, sourceId, limit).items
+
+    /** E5s2: one page of [searchAudio] (pages numbered from 1). */
+    suspend fun searchAudioPage(
+        query: String,
+        page: Int,
+        sourceId: String = "api-openverse-audio",
+        limit: Int = 20
+    ): SourcePage {
         val now = System.currentTimeMillis()
         if (now < rateLimitedUntilMs) {
             Logger.info(
                 TAG,
                 "Skipping Openverse — rate limited for another ${(rateLimitedUntilMs - now) / 1000}s"
             )
-            return emptyList()
+            return SourcePage.NONE
         }
 
         return try {
             val q = java.net.URLEncoder.encode(query.ifBlank { "music" }, "UTF-8")
-            val url = "$BASE_URL?q=$q&page_size=$limit&mature=false"
+            val url = "$BASE_URL?q=$q&page_size=$limit&mature=false" + pageParam(page)
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val body = client.newCall(request).execute().use { res ->
                 if (res.code == 429) {
                     rateLimitedUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
                     Logger.warn(TAG, "Openverse rate limit (429) — backing off for 1h")
-                    return emptyList()
+                    return SourcePage.NONE
                 }
                 if (!res.isSuccessful) {
                     Logger.warn(TAG, "Openverse returned ${res.code}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
                 res.body?.string()
-            } ?: return emptyList()
+            } ?: return SourcePage.failed()
 
             val root = gson.fromJson(body, JsonObject::class.java)
-            val results = root.getAsJsonArray("results") ?: return emptyList()
+            val results = root.getAsJsonArray("results") ?: return SourcePage.END
 
             val items = mutableListOf<FeedItem>()
             var skippedUnplayable = 0
@@ -202,15 +215,12 @@ object OpenverseApiClient {
                 try {
                     val obj = element.asJsonObject
 
-                    fun str(key: String): String? =
-                        obj.get(key)?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-
-                    val id = str("id") ?: continue
+                    val id = obj.str("id") ?: continue
                     // `url` is the actual audio file; without it there is nothing to play.
-                    val streamUrl = str("url") ?: continue
-                    val title = str("title") ?: "Untitled"
+                    val streamUrl = obj.str("url") ?: continue
+                    val title = obj.str("title") ?: "Untitled"
 
-                    val filetype = str("filetype")?.lowercase()
+                    val filetype = obj.str("filetype")?.lowercase()
                     // NB: `filetype in PLAYABLE_FILETYPES` with a String? does
                     // not compile — Set<String>.contains takes a non-null
                     // String. Branch on nullability instead of relying on `in`.
@@ -225,9 +235,9 @@ object OpenverseApiClient {
                         continue
                     }
 
-                    val creator = str("creator")
-                    val provider = str("provider") ?: str("source")
-                    val license = str("license")?.uppercase()
+                    val creator = obj.str("creator")
+                    val provider = obj.str("provider") ?: obj.str("source")
+                    val license = obj.str("license")?.uppercase()
 
                     val durationMs = try {
                         obj.get("duration")?.takeIf { !it.isJsonNull }?.asLong
@@ -255,10 +265,10 @@ object OpenverseApiClient {
                             id = "openverse_$id",
                             sourceId = sourceId,
                             title = title,
-                            url = str("foreign_landing_url") ?: streamUrl,
+                            url = obj.str("foreign_landing_url") ?: streamUrl,
                             author = creator,
                             excerpt = excerpt.ifBlank { null },
-                            thumbnailUrl = str("thumbnail"),
+                            thumbnailUrl = obj.str("thumbnail"),
                             publishedAt = UNDATED,
                             mediaUrl = streamUrl,
                             mediaType = "audio",
@@ -272,12 +282,12 @@ object OpenverseApiClient {
 
             Logger.info(
                 TAG,
-                "Openverse: fetched ${items.size} tracks for '$query' (skipped $skippedUnplayable unplayable)"
+                "Openverse: fetched ${items.size} tracks for '${Logger.redact(query)}' (skipped $skippedUnplayable unplayable)" + pageSuffix(page)
             )
-            items
+            SourcePage(items, hasMore = results.size() > 0 && page < (root.intField("page_count") ?: page))
         } catch (e: Exception) {
             Logger.error(TAG, "Openverse request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 }

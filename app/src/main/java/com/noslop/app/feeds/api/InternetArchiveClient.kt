@@ -32,10 +32,11 @@ object InternetArchiveClient {
     // Cap the number we resolve. Items past the cap are DROPPED rather than
     // emitted with the bare /download/<id> directory URL, which is a file
     // listing and will not play.
-    private const val MAX_METADATA_RESOLUTIONS = 25
+    // The cap counts per fetch. It used to be one counter for the whole app, reset only by searches, so
+    // the browsing fetches (popular video, popular audio) found it used up and dropped everything.
+    private const val MAX_METADATA_RESOLUTIONS = 10
 
-    private val metadataResolutions = java.util.concurrent.atomic.AtomicInteger(0)
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
 
     // --- NOSLOP_IMAGE_SOURCES_V1 ---
     // Archive.org carries an enormous volume of machine-uploaded YouTube
@@ -56,6 +57,23 @@ object InternetArchiveClient {
     }
 
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
+
+    /** A search field: a bare string, or an array when the item has several values. */
+    internal fun firstText(field: com.google.gson.JsonElement?): String? = try {
+        when {
+            field == null || field.isJsonNull -> null
+            field.isJsonArray -> field.asJsonArray.firstOrNull()?.takeIf { !it.isJsonNull }?.asString
+            else -> field.asString
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** The log line of one fetch: how many results were kept, and why the others were dropped. */
+    internal fun fetchSummary(kept: Int, results: Int, drops: Map<String, Int>): String {
+        val why = drops.entries.sortedBy { it.key }.joinToString(", ") { "${it.key} ${it.value}" }
+        return "Internet Archive: fetched $kept of $results results" + if (why.isEmpty()) "" else " (dropped: $why)"
+    }
 
     /**
      * Search for videos on Internet Archive.
@@ -80,12 +98,38 @@ object InternetArchiveClient {
         rows: Int = 20
     ): List<FeedItem> {
         val qTerm = query.trim()
-        val queryPart = if (qTerm.isBlank()) "mediatype:audio AND downloads:[100 TO 999999]" else "($qTerm) AND mediatype:audio"
+        val queryPart = if (qTerm.isBlank()) "collection:(etree OR netlabels OR 78rpm) AND mediatype:audio" else "($qTerm) AND (collection:etree OR collection:netlabels OR collection:78rpm OR mediatype:audio)"
         val encodedQuery = java.net.URLEncoder.encode(
-            "$queryPart AND -subject:youtube AND -collection:opensource_audio",
+            "$queryPart AND -subject:youtube",
             "UTF-8"
         )
         return search(encodedQuery, "audio", sourceId, rows)
+    }
+
+    /**
+     * E5s2: one page of [searchAudio] for a user search (pages numbered from 1). [newestFirst] sorts by
+     * the date the item was published on the Archive instead of by downloads.
+     */
+    suspend fun searchAudioPage(
+        query: String,
+        page: Int,
+        newestFirst: Boolean,
+        sourceId: String = "api-archive-audio",
+        rows: Int = 20
+    ): SourcePage {
+        val qTerm = query.trim()
+        val queryPart = if (qTerm.isBlank()) "collection:(etree OR netlabels OR 78rpm) AND mediatype:audio" else "($qTerm) AND (collection:etree OR collection:netlabels OR collection:78rpm OR mediatype:audio)"
+        val encodedQuery = java.net.URLEncoder.encode(
+            "$queryPart AND -subject:youtube",
+            "UTF-8"
+        )
+        val sort = if (newestFirst) "publicdate+desc" else "downloads+desc"
+        val url = "https://archive.org/advancedsearch.php?" +
+                "q=$encodedQuery&" +
+                "fl[]=identifier,title,description,creator,mediatype,date,subject&" +
+                "sort[]=$sort&" +
+                "rows=$rows&page=$page&output=json"
+        return fetchAndParsePage(url, "audio", sourceId)
     }
 
     /**
@@ -96,19 +140,14 @@ object InternetArchiveClient {
         rows: Int = 20
     ): List<FeedItem> {
         val encodedQuery = java.net.URLEncoder.encode(
-            "(collection:78rpm OR collection:netlabels OR collection:etree OR collection:oldtimeradio OR mediatype:audio) AND -subject:youtube", "UTF-8"
+            "collection:(netlabels OR etree OR 78rpm OR audio_music) AND mediatype:audio AND -subject:quran AND -title:quran", "UTF-8"
         )
         val url = "https://archive.org/advancedsearch.php?" +
                 "q=$encodedQuery&" +
                 "fl[]=identifier,title,description,creator,mediatype,date,subject&" +
-                "sort[]=downloads+desc&" +
+                "sort[]=week+desc&" +
                 "rows=$rows&output=json"
         return fetchAndParse(url, "audio", sourceId)
-    }
-
-    /** NOSLOP_ARCHIVE_BUDGET_V1 — reset the per-search resolution budget. */
-    private fun resetMetadataBudget() {
-        metadataResolutions.set(0)
     }
 
     /**
@@ -129,31 +168,12 @@ object InternetArchiveClient {
         return fetchAndParse(url, "video", sourceId)
     }
 
-    /**
-     * Get public domain feature films.
-     */
-    suspend fun getPublicDomainFilms(
-        sourceId: String = "api-archive-video",
-        rows: Int = 20
-    ): List<FeedItem> {
-        val encodedQuery = java.net.URLEncoder.encode(
-            "collection:feature_films AND mediatype:movies", "UTF-8"
-        )
-        val url = "https://archive.org/advancedsearch.php?" +
-                "q=$encodedQuery&" +
-                "fl[]=identifier,title,description,creator,mediatype,date,subject&" +
-                "sort[]=downloads+desc&" +
-                "rows=$rows&output=json"
-        return fetchAndParse(url, "video", sourceId)
-    }
-
     private suspend fun search(
         encodedQuery: String,
         defaultMediaType: String,
         sourceId: String,
         rows: Int
     ): List<FeedItem> {
-        resetMetadataBudget()  // NOSLOP_ARCHIVE_BUDGET_V1
         val url = "https://archive.org/advancedsearch.php?" +
                 "q=$encodedQuery&" +
                 "fl[]=identifier,title,description,creator,mediatype,date,subject&" +
@@ -162,31 +182,48 @@ object InternetArchiveClient {
         return fetchAndParse(url, defaultMediaType, sourceId)
     }
 
-    private suspend fun fetchAndParse(url: String, defaultMediaType: String, sourceId: String): List<FeedItem> {
-        return try {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0")
-                .build()
+    private suspend fun fetchAndParse(url: String, defaultMediaType: String, sourceId: String): List<FeedItem> =
+        fetchAndParsePage(url, defaultMediaType, sourceId).items
 
-            val response = client.newCall(request).execute()
+    /** E5s2: [fetchAndParse], with whether the search has a further page. */
+    private suspend fun fetchAndParsePage(url: String, defaultMediaType: String, sourceId: String): SourcePage {
+        return try {
+            // NOSLOP_HONEST_USER_AGENT_V1 — NoSlop names itself; one retry as a browser only if refused.
+            val host = com.noslop.app.net.NoSlopUserAgent.hostOf(url)
+            val asBrowser = com.noslop.app.net.NoSlopUserAgent.needsBrowser(host)
+            fun call(userAgent: String) = client.newCall(Request.Builder().url(url).header("User-Agent", userAgent).build()).execute()
+            var response = call(if (asBrowser) com.noslop.app.net.NoSlopUserAgent.BROWSER else com.noslop.app.net.NoSlopUserAgent.value)
+            if (!asBrowser && com.noslop.app.net.NoSlopUserAgent.shouldRetryAsBrowser(response.code)) {
+                Logger.warn(TAG, "$host refused NoSlop's User-Agent (HTTP ${response.code}); retrying as a browser")
+                response.close()
+                com.noslop.app.net.NoSlopUserAgent.rememberNeedsBrowser(host)
+                response = call(com.noslop.app.net.NoSlopUserAgent.BROWSER)
+            }
             if (!response.isSuccessful) {
                 Logger.warn(TAG, "Internet Archive API returned ${response.code}")
-                return emptyList()
+                response.close()
+                return SourcePage.failed()
             }
 
-            val body = response.body?.string() ?: return emptyList()
+            val body = response.body?.string() ?: return SourcePage.failed()
             val root = gson.fromJson(body, JsonObject::class.java)
-            val docs = root.getAsJsonObject("response")
-                ?.getAsJsonArray("docs") ?: return emptyList()
+            val responseObj = root.getAsJsonObject("response") ?: return SourcePage.END
+            val docs = responseObj.getAsJsonArray("docs") ?: return SourcePage.END
+
+            val metadataLookups = java.util.concurrent.atomic.AtomicInteger(0)
+            val drops = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+            fun dropped(reason: String): FeedItem? {
+                drops.getOrPut(reason) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+                return null
+            }
 
             val items = coroutineScope {
                 docs.mapNotNull { doc ->
                     async(Dispatchers.IO) {
                         try {
                             val obj = doc.asJsonObject
-                            val identifier = obj.get("identifier")?.asString ?: return@async null
-                            val title = obj.get("title")?.asString ?: return@async null
+                            val identifier = firstText(obj.get("identifier")) ?: return@async dropped("no id")
+                            val title = firstText(obj.get("title")) ?: return@async dropped("no title")
 
                             // --- NOSLOP_IMAGE_SOURCES_V1 ---
                             // `subject` comes back as either a bare string or an
@@ -202,13 +239,13 @@ object InternetArchiveClient {
 
                             if (isLowValueUpload(identifier, title, subjectText)) {
                                 Logger.debug(TAG, "Filtered YouTube-mirror upload: $identifier")
-                                return@async null
+                                return@async dropped("YouTube mirror")
                             }
 
-                            val creator = try { obj.get("creator")?.asString } catch (_: Exception) { null }
-                            val description = try { obj.get("description")?.asString?.take(300) } catch (_: Exception) { null }
-                            val dateStr = try { obj.get("date")?.asString } catch (_: Exception) { null }
-                            val mediatype = try { obj.get("mediatype")?.asString } catch (_: Exception) { null }
+                            val creator = firstText(obj.get("creator"))
+                            val description = firstText(obj.get("description"))?.take(300)
+                            val dateStr = firstText(obj.get("date"))
+                            val mediatype = firstText(obj.get("mediatype"))
 
                             val resolvedMediaType = when (mediatype) {
                                 "movies" -> "video"
@@ -217,18 +254,19 @@ object InternetArchiveClient {
                             }
 
                             var archiveMediaUrl = "https://archive.org/download/$identifier"
+                            var noFileReason = "no playable file"
 
                             // Resolve actual playable file URLs from metadata for both audio and video
                             if (resolvedMediaType == "audio" || resolvedMediaType == "video") {
                                 // --- NOSLOP_ARCHIVE_BUDGET_V1 ---
-                                if (metadataResolutions.incrementAndGet() > MAX_METADATA_RESOLUTIONS) {
+                                if (metadataLookups.incrementAndGet() > MAX_METADATA_RESOLUTIONS) {
                                     Logger.debug(TAG, "Metadata resolution cap reached; dropping $identifier")
-                                    return@async null
+                                    return@async dropped("over the lookup cap")
                                 }
                                 try {
                                     val metaUrl = "https://archive.org/metadata/$identifier/files"
                                     Logger.debug(TAG, "Fetching metadata for $identifier from: $metaUrl")
-                                    if (!isActive) return@async null
+                                    if (!isActive) return@async dropped("cancelled")
                                     val metaReq = Request.Builder().url(metaUrl).build()
                                     val metaRes = client.newCall(metaReq).execute()
                                     val metaBody = metaRes.body?.string()
@@ -289,53 +327,26 @@ object InternetArchiveClient {
                                             }
                                         } else {
                                             Logger.warn(TAG, "No 'result' array in metadata for $identifier")
+                                            noFileReason = "metadata lookup failed"
                                             if (resolvedMediaType == "audio") archiveMediaUrl = ""
                                         }
                                     } else {
                                         Logger.warn(TAG, "Empty metadata body for $identifier")
+                                        noFileReason = "metadata lookup failed"
                                         if (resolvedMediaType == "audio") archiveMediaUrl = ""
                                     }
                                 } catch (e: Exception) {
                                     Logger.warn(TAG, "Failed to resolve media file for $identifier: ${e.message}")
+                                    noFileReason = "metadata lookup failed"
                                     if (resolvedMediaType == "audio") archiveMediaUrl = ""
                                 }
                             }
                             
-                            // Validate the resolved URL
-                            var finalMediaUrl: String? = archiveMediaUrl
+                            var finalMediaUrl: String? = archiveMediaUrl.takeIf { it.isNotBlank() }
                             var finalMediaType = resolvedMediaType
-                            
-                            if (archiveMediaUrl.isEmpty()) {
-                                finalMediaUrl = null // Drop
-                            } else {
-                                try {
-                                    if (!isActive) return@async null
-                                    val headReq = Request.Builder().url(archiveMediaUrl).head().build()
-                                    val headRes = client.newCall(headReq).execute()
-                                    val code = headRes.code
-                                    val contentType = headRes.header("Content-Type") ?: ""
-                                    headRes.close()
-                                    
-                                    if (code == 401 || code == 403 || contentType.contains("text/html")) {
-                                        if (finalMediaType == "audio") {
-                                            Logger.warn(TAG, "Audio URL is HTML or restricted ($identifier), dropping item")
-                                            finalMediaUrl = null
-                                        } else {
-                                            Logger.warn(TAG, "Download URL is HTML/restricted ($identifier), using embed fallback")
-                                            finalMediaUrl = "https://archive.org/embed/$identifier"
-                                            finalMediaType = "video" // Embeds are handled via WebView
-                                        }
-                                    } else if (code == 404) {
-                                        Logger.warn(TAG, "Download URL not found ($identifier), skipping")
-                                        finalMediaUrl = null
-                                    }
-                                } catch (e: Exception) {
-                                    Logger.warn(TAG, "Failed to validate URL for $identifier: ${e.message}")
-                                }
-                            }
 
                             if (finalMediaUrl == null) {
-                                return@async null // Skip this item as it has no valid playable URL
+                                return@async dropped(noFileReason) // Skip this item as it has no valid playable URL
                             }
 
                             Logger.debug(TAG, "Final mediaUrl for $identifier ($finalMediaType): $finalMediaUrl")
@@ -355,17 +366,20 @@ object InternetArchiveClient {
                             )
                         } catch (e: Exception) {
                             Logger.debug(TAG, "Skipping malformed Archive item: ${e.message}")
-                            null
+                            dropped("malformed")
                         }
                     }
                 }.awaitAll().filterNotNull()
             }
 
-            Logger.info(TAG, "Internet Archive: fetched ${items.size} items")
-            items
+            Logger.info(TAG, fetchSummary(items.size, docs.size(), drops.mapValues { it.value.get() }))
+            // numFound counts every match; start is where this page began.
+            val numFound = responseObj.intField("numFound") ?: 0
+            val start = responseObj.intField("start") ?: 0
+            SourcePage(items, hasMore = docs.size() > 0 && start + docs.size() < numFound)
         } catch (e: Exception) {
             Logger.error(TAG, "Internet Archive API request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 }

@@ -21,48 +21,59 @@ import okhttp3.Request
 object HackerNewsApiClient {
 
     private const val TAG = "HACKERNEWS_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
     suspend fun searchStories(
         query: String,
         sourceId: String = "api-hackernews-search",
         limit: Int = 15
-    ): List<FeedItem> {
-        if (query.isBlank()) return emptyList()
+    ): List<FeedItem> = searchStoriesPage(query, 1, newestFirst = false, sourceId = sourceId, limit = limit).items
+
+    /**
+     * E5s2: one page of [searchStories] (pages numbered from 1; Algolia numbers them from 0).
+     * [newestFirst] uses Algolia's search_by_date, which lists matches newest first.
+     */
+    suspend fun searchStoriesPage(
+        query: String,
+        page: Int,
+        newestFirst: Boolean,
+        sourceId: String = "api-hackernews-search",
+        limit: Int = 15
+    ): SourcePage {
+        if (query.isBlank()) return SourcePage.NONE
 
         return try {
             val q = java.net.URLEncoder.encode(query, "UTF-8")
-            val url = "https://hn.algolia.com/api/v1/search?query=$q" +
-                "&tags=story&hitsPerPage=$limit"
+            val endpoint = if (newestFirst) "search_by_date" else "search"
+            val url = "https://hn.algolia.com/api/v1/$endpoint?query=$q" +
+                "&tags=story&hitsPerPage=$limit" +
+                (if (page > 1) "&page=${page - 1}" else "")
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val body = client.newCall(request).execute().use { res ->
                 if (!res.isSuccessful) {
                     Logger.warn(TAG, "Hacker News returned ${res.code}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
                 res.body?.string()
-            } ?: return emptyList()
+            } ?: return SourcePage.failed()
 
             val root = gson.fromJson(body, JsonObject::class.java)
-            val hits = root.getAsJsonArray("hits") ?: return emptyList()
+            val hits = root.getAsJsonArray("hits") ?: return SourcePage.END
 
             val items = mutableListOf<FeedItem>()
             for (element in hits) {
                 try {
                     val obj = element.asJsonObject
-                    fun str(key: String): String? =
-                        obj.get(key)?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-
-                    val objectId = str("objectID") ?: continue
-                    val title = str("title") ?: str("story_title") ?: continue
+                    val objectId = obj.str("objectID") ?: continue
+                    val title = obj.str("title") ?: obj.str("story_title") ?: continue
                     // Prefer the linked article; fall back to the discussion.
-                    val link = str("url") ?: "https://news.ycombinator.com/item?id=$objectId"
+                    val link = obj.str("url") ?: "https://news.ycombinator.com/item?id=$objectId"
 
                     val points = try {
                         obj.get("points")?.takeIf { !it.isJsonNull }?.asInt
@@ -80,7 +91,7 @@ object HackerNewsApiClient {
                     val excerpt = listOfNotNull(
                         points?.let { "$it points" },
                         comments?.let { "$it comments" },
-                        str("author")?.let { "by $it" }
+                        obj.str("author")?.let { "by $it" }
                     ).joinToString(" · ")
 
                     items.add(
@@ -89,7 +100,7 @@ object HackerNewsApiClient {
                             sourceId = sourceId,
                             title = title,
                             url = link,
-                            author = str("author"),
+                            author = obj.str("author"),
                             excerpt = excerpt.ifBlank { null },
                             thumbnailUrl = null,
                             publishedAt = createdAt ?: 0L,
@@ -103,11 +114,11 @@ object HackerNewsApiClient {
                 }
             }
 
-            Logger.info(TAG, "Hacker News '$query': ${items.size} stories")
-            items
+            Logger.info(TAG, "Hacker News '${Logger.redact(query)}': ${items.size} stories" + pageSuffix(page))
+            SourcePage(items, hasMore = hits.size() > 0 && page < (root.intField("nbPages") ?: 0))
         } catch (e: Exception) {
             Logger.error(TAG, "Hacker News request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 }

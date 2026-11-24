@@ -6,6 +6,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +27,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -218,7 +228,7 @@ fun OnboardingScreen(
                             .height(50.dp)
                             .testTag("onboarding_back_button")
                     ) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back".tr)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back".tr)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Back".tr, fontWeight = FontWeight.Bold)
                     }
@@ -276,7 +286,7 @@ fun OnboardingScreen(
                             color = if (canProceed) PrimaryBlack else TextMuted
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Icon(if (currentStep == 8) Icons.Default.Check else Icons.Default.ArrowForward, contentDescription = "Next".tr)
+                        Icon(if (currentStep == 8) Icons.Default.Check else Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next".tr)
                     }
                 }
             }
@@ -286,60 +296,176 @@ fun OnboardingScreen(
 
 @Composable
 fun Step1Welcome(viewModel: NoSlopViewModel, onComplete: () -> Unit) {
+    val needsRecovery by viewModel.needsIdentityRecovery.collectAsState()
+    LaunchedEffect(Unit) {
+        viewModel.checkIdentityRecoveryState()
+    }
     val context = LocalContext.current
     var showRestoreDialog by remember { mutableStateOf(false) }
     var mnemonicInput by remember { mutableStateOf("") }
     var isRestoring by remember { mutableStateOf(false) }
     var restoreError by remember { mutableStateOf<String?>(null) }
+    // R5: an unauthenticated (older) archive needs the user's confirmation, as in Settings. Onboarding
+    // passed no handler, so such a restore spun forever.
+    var pendingLegacyUri by remember { mutableStateOf<android.net.Uri?>(null) }
+
+    fun startRestore(uri: android.net.Uri, allowLegacy: Boolean) {
+        // R5: the Word Cloud as typed; BackupManager tries its canonical and as-typed forms.
+        viewModel.importBackupFromUri(
+            context,
+            mnemonicInput,
+            uri,
+            allowLegacyUnauthenticated = allowLegacy,
+            onLegacyDetected = {
+                isRestoring = false
+                pendingLegacyUri = uri
+            },
+            onFailed = { reason ->
+                restoreError = com.noslop.app.util.LanguageManager.translate("Restore failed: {reason}").replace("{reason}", reason)
+            }
+        ) { success ->
+            if (!success) {
+                isRestoring = false
+                if (restoreError == null) {
+                    restoreError = com.noslop.app.util.LanguageManager.translate("Failed to decrypt or import backup. Check your mnemonic.")
+                }
+            } else {
+                // importBackupFromUri restarts the process automatically on success.
+            }
+        }
+    }
     
     val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            viewModel.importBackupFromUri(context, mnemonicInput.trim(), uri) { success ->
-                if (!success) {
-                    isRestoring = false
-                    restoreError = "Failed to decrypt or import backup. Check your mnemonic."
-                } else {
-                    // importBackupFromUri restarts the process automatically on success.
-                }
-            }
+            startRestore(uri, allowLegacy = false)
         } else {
             isRestoring = false
         }
     }
 
+    val welcomeSlides = remember {
+        listOf(
+            Triple(
+                Icons.Default.Security,
+                "Welcome to NoSlop",
+                "No accounts, no email, no central servers. Your keys, database and media stay encrypted on this device."
+            ),
+            Triple(
+                Icons.Default.Hub,
+                "Peer-to-Peer Over Tor",
+                "End-to-end encrypted direct messages, group chats and friends-only sharing directly between phones."
+            ),
+            Triple(
+                Icons.Default.Tune,
+                "Your Feed, Zero Algorithms",
+                "Follow creators on the mesh and read the open web through a tracker-free aggregator you control."
+            )
+        )
+    }
+    val welcomePagerState = rememberPagerState(pageCount = { welcomeSlides.size })
+    val pulse by rememberInfiniteTransition(label = "welcomePulse").animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "welcomePulseScale"
+    )
+
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = Icons.Default.Info,
-            contentDescription = null,
-            tint = AccentGreen,
-            modifier = Modifier.size(80.dp)
-        )
+        if (needsRecovery) {
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                colors = CardDefaults.cardColors(containerColor = DestructiveRed.copy(alpha = 0.2f)),
+                border = BorderStroke(1.dp, DestructiveRed)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = DestructiveRed)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Identity Recovery Required".tr, fontWeight = FontWeight.Bold, color = TextLight)
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        "An unreadable or quarantined identity was detected. Restore your existing account from a backup or Word Cloud, or start fresh.".tr,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextLight
+                    )
+                }
+            }
+        }
+
+        HorizontalPager(
+            state = welcomePagerState,
+            modifier = Modifier.fillMaxWidth()
+        ) { page ->
+            val (icon, title, body) = welcomeSlides[page]
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                border = BorderStroke(1.dp, BorderSubtle),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size((76 * pulse).dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(AccentGreen.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = AccentGreen,
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(20.dp))
+                    Text(
+                        text = title.tr,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = TextLight,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = body.tr,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 22.sp
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(welcomeSlides.size) { index ->
+                val active = welcomePagerState.currentPage == index
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .size(width = if (active) 20.dp else 8.dp, height = 8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (active) AccentGreen else TextMuted.copy(alpha = 0.5f))
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
-        
-        Text(
-            text = "Welcome to NoSlop".tr,
-            style = MaterialTheme.typography.headlineMedium,
-            color = TextLight,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(modifier = Modifier.height(16.dp))
-        Text(
-            text = "The serverless, unfilterable feed reader and social mesh node.\n\n" +
-                   "• No algorithms\n" +
-                   "• No central servers\n" +
-                   "• End-to-end encrypted DMs\n" +
-                   "• P2P Gossip Mesh",
-            style = MaterialTheme.typography.bodyLarge,
-            color = TextMuted,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 16.dp)
-        )
-        
-        Spacer(modifier = Modifier.height(32.dp))
         
         OutlinedButton(
             onClick = { showRestoreDialog = true },
@@ -349,9 +475,42 @@ fun Step1Welcome(viewModel: NoSlopViewModel, onComplete: () -> Unit) {
         ) {
             Icon(Icons.Default.SettingsBackupRestore, contentDescription = null, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Restore from Backup".tr, fontWeight = FontWeight.Bold)
+            Text("Restore from Backup Archive".tr, fontWeight = FontWeight.Bold)
         }
         
+        pendingLegacyUri?.let { legacyUri ->
+            AlertDialog(
+                onDismissRequest = { pendingLegacyUri = null },
+                containerColor = SurfaceDark,
+                title = { Text("Older Backup Format".tr, color = TextLight, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "This backup was made by an older NoSlop version and is not tamper-protected. Only continue if you made this file yourself and it has not left your control.".tr,
+                        color = TextMuted,
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingLegacyUri = null
+                            isRestoring = true
+                            restoreError = null
+                            startRestore(legacyUri, allowLegacy = true)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                    ) {
+                        Text("Proceed with Import".tr, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingLegacyUri = null }) {
+                        Text("Cancel".tr, color = TextMuted)
+                    }
+                }
+            )
+        }
+
         if (showRestoreDialog) {
             AlertDialog(
                 onDismissRequest = { if (!isRestoring) showRestoreDialog = false },
@@ -359,7 +518,7 @@ fun Step1Welcome(viewModel: NoSlopViewModel, onComplete: () -> Unit) {
                 title = { Text("Restore Profile Backup".tr, color = TextLight, fontWeight = FontWeight.Bold) },
                 text = {
                     Column {
-                        Text("Enter your 24-word 'Word Cloud' to decrypt the backup file. The app will restart upon success.".tr, color = TextMuted, fontSize = 14.sp)
+                        Text("Enter the 12-word 'Word Cloud' password used when creating this backup file. The app will restart upon success.".tr, color = TextMuted, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(16.dp))
                         OutlinedTextField(
                             value = mnemonicInput,
@@ -397,6 +556,8 @@ fun Step1Welcome(viewModel: NoSlopViewModel, onComplete: () -> Unit) {
                 }
             )
         }
+
+
     }
 }
 
@@ -425,7 +586,7 @@ fun Step2Language(
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 24.dp)
         )
 
-        val languages = listOf("en" to "English", "hu" to "Magyar")
+        val languages = com.noslop.app.util.LanguageManager.supportedLanguages
         
         LazyColumn(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
@@ -527,7 +688,7 @@ fun Step3Identity(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Word Cloud Password (BIP39):".tr,
+                        text = "Word Cloud Password:".tr,
                         style = MaterialTheme.typography.labelMedium,
                         color = AccentGreen,
                         fontWeight = FontWeight.Bold
@@ -642,13 +803,6 @@ fun Step5Creators(
     var channelSearchQuery by remember { mutableStateOf("") }
     var searchedChannels by remember { mutableStateOf<List<String>>(emptyList()) }
     var isSearchingChannels by remember { mutableStateOf(false) }
-
-    // Pre-warm the Invidious instance cache so the first search is fast
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            try { com.noslop.app.feeds.api.InvidiousApiClient.preWarmInstances() } catch (_: Exception) {}
-        }
-    }
 
     LaunchedEffect(channelSearchQuery) {
         if (channelSearchQuery.isBlank()) {

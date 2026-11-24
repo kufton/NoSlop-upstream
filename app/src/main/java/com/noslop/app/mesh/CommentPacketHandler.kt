@@ -24,11 +24,27 @@ class CommentPacketHandler(
 
     suspend fun handleComment(packet: NetworkPacket): Boolean {
         val commPay = packet.getCommentPayload() ?: return false
-        var payloadToVerify = "${commPay.postId}|${commPay.comment.id}|${commPay.comment.content}|${commPay.comment.timestamp}"
+        val mediaHash = commPay.comment.mediaMetadata?.sha256
+        val encPayloadV2 = if (mediaHash != null) {
+            com.noslop.app.crypto.CryptoService.encodeForSigning(
+                commPay.postId, commPay.comment.id, commPay.comment.content, commPay.comment.timestamp.toString(), commPay.comment.authorAvatarB64, mediaHash
+            )
+        } else null
+        val encPayload = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            commPay.postId, commPay.comment.id, commPay.comment.content, commPay.comment.timestamp.toString(), commPay.comment.authorAvatarB64
+        )
+        val encPayloadNoAvatar = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            commPay.postId, commPay.comment.id, commPay.comment.content, commPay.comment.timestamp.toString()
+        )
+        var pipePayload = "${commPay.postId}|${commPay.comment.id}|${commPay.comment.content}|${commPay.comment.timestamp}"
         if (commPay.comment.authorAvatarB64 != null) {
-            payloadToVerify += "|${commPay.comment.authorAvatarB64}"
+            pipePayload += "|${commPay.comment.authorAvatarB64}"
         }
-        val isValid = CryptoService.verify(payloadToVerify, commPay.comment.signature, commPay.comment.authorId)
+        val isV2 = encPayloadV2 != null && CryptoService.verify(encPayloadV2, commPay.comment.signature, commPay.comment.authorId)
+        val isValid = isV2 ||
+            CryptoService.verify(encPayload, commPay.comment.signature, commPay.comment.authorId) ||
+            CryptoService.verify(encPayloadNoAvatar, commPay.comment.signature, commPay.comment.authorId) ||
+            CryptoService.verify(pipePayload, commPay.comment.signature, commPay.comment.authorId)
         if (!isValid) {
             Logger.warn(TAG, "Rejected gossip comment: Signature verification failed")
             return false
@@ -46,7 +62,13 @@ class CommentPacketHandler(
             mediaId = commPay.comment.mediaId,
             mediaType = commPay.comment.mediaType
         )
-        commentDao.insertComment(meshComment)
+        // P1-A: a replayed COMMENT must not restore a deleted comment or roll back an edit.
+        if (!commentDao.insertCommentSafely(meshComment)) {
+            Logger.debug(TAG, "Dropping COMMENT ${commPay.comment.id}: deleted, author mismatch, or not newer than the stored revision")
+            return true
+        }
+        // R2: keep the signed digest (sync re-serving, download verification).
+        if (isV2) repo.recordMediaDigest(commPay.comment.mediaId, mediaHash)
         
         if (commPay.comment.mediaId != null) {
             val authorPeer = repo.peerDao.getPeerByPublicKey(commPay.comment.authorId)
@@ -58,7 +80,8 @@ class CommentPacketHandler(
                 size = 0,
                 chunkCount = 0,
                 originNode = peerOnion,
-                ownerId = commPay.comment.authorId
+                ownerId = commPay.comment.authorId,
+                sha256 = if (isV2) mediaHash else null
             )
             com.noslop.app.mesh.MediaManager.checkAndAutoDownload(
                 fakeMeta,
@@ -105,11 +128,19 @@ class CommentPacketHandler(
 
     suspend fun handleEditComment(packet: NetworkPacket): Boolean {
         val editPay = packet.getEditCommentPayload() ?: return false
-        var payloadToVerify = "${editPay.postId}|${editPay.commentId}|${editPay.content}|${editPay.timestamp}"
+        val encWithAvatar = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            editPay.postId, editPay.commentId, editPay.content, editPay.timestamp.toString(), editPay.authorAvatarB64
+        )
+        val encNoAvatar = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            editPay.postId, editPay.commentId, editPay.content, editPay.timestamp.toString()
+        )
+        var pipePayload = "${editPay.postId}|${editPay.commentId}|${editPay.content}|${editPay.timestamp}"
         if (editPay.authorAvatarB64 != null) {
-            payloadToVerify += "|${editPay.authorAvatarB64}"
+            pipePayload += "|${editPay.authorAvatarB64}"
         }
-        val isValid = CryptoService.verify(payloadToVerify, editPay.signature, editPay.authorId)
+        val isValid = CryptoService.verify(encWithAvatar, editPay.signature, editPay.authorId) ||
+            CryptoService.verify(encNoAvatar, editPay.signature, editPay.authorId) ||
+            CryptoService.verify(pipePayload, editPay.signature, editPay.authorId)
         if (!isValid) return false
 
         val existingComment = commentDao.getCommentById(editPay.commentId)
@@ -118,8 +149,8 @@ class CommentPacketHandler(
                 Logger.warn(TAG, "Rejected EDIT_COMMENT: Author mismatch")
                 return false
             }
-            if (editPay.timestamp >= existingComment.timestamp) {
-                commentDao.updateCommentContent(editPay.commentId, editPay.content, editPay.timestamp, editPay.signature)
+            // P1-A: an edit never revives a deleted comment, and an older edit never wins.
+            if (commentDao.editCommentSafely(editPay.commentId, editPay.authorId, editPay.content, editPay.timestamp, editPay.signature)) {
                 Logger.info(TAG, "Applied EDIT_COMMENT for ${editPay.commentId}")
             }
         }
@@ -128,8 +159,12 @@ class CommentPacketHandler(
 
     suspend fun handleDeleteComment(packet: NetworkPacket): Boolean {
         val deletePay = packet.getDeleteCommentPayload() ?: return false
-        val payloadToVerify = "${deletePay.postId}|${deletePay.commentId}|${deletePay.authorId}|${deletePay.timestamp}"
-        val isValid = CryptoService.verify(payloadToVerify, deletePay.signature, deletePay.authorId)
+        val encPayload = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            deletePay.postId, deletePay.commentId, deletePay.authorId, deletePay.timestamp.toString()
+        )
+        val pipePayload = "${deletePay.postId}|${deletePay.commentId}|${deletePay.authorId}|${deletePay.timestamp}"
+        val isValid = CryptoService.verify(encPayload, deletePay.signature, deletePay.authorId) ||
+            CryptoService.verify(pipePayload, deletePay.signature, deletePay.authorId)
         if (!isValid) return false
 
         val existingComment = commentDao.getCommentById(deletePay.commentId)
@@ -139,9 +174,13 @@ class CommentPacketHandler(
                 return false
             }
             if (deletePay.timestamp >= existingComment.timestamp) {
-                commentDao.markCommentDeleted(deletePay.commentId)
+                // P1-A: also tombstoned, so a replayed COMMENT / EDIT_COMMENT cannot bring it back.
+                commentDao.deleteCommentWithTombstone(deletePay.commentId, deletePay.authorId, deletePay.timestamp)
                 Logger.info(TAG, "Applied DELETE_COMMENT for ${deletePay.commentId}")
             }
+        } else {
+            // P1-A: delete-before-create. Remember the signed deletion so the comment is not stored later.
+            commentDao.deleteCommentWithTombstone(deletePay.commentId, deletePay.authorId, deletePay.timestamp)
         }
         return true
     }

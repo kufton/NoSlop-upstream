@@ -21,6 +21,40 @@ class ExistingDeploymentException(message: String = "Existing HAI-Net deployment
 object SshDeployer {
     private const val TAG = "SshDeployer"
 
+    // NOSLOP_SSH_HOSTKEY_V1 — the NAT keepalive used to run on GlobalScope,
+    // which is unstructured and uncancellable. It now has an owner.
+    private val keepAliveScope = kotlinx.coroutines.CoroutineScope(
+        Dispatchers.IO + kotlinx.coroutines.SupervisorJob() + com.noslop.app.util.AppScopes.exceptionHandler
+    )
+
+    /**
+     * Forget the pinned SSH host key for one host, or for every host when
+     * [host] is null. Call this from Settings when the user has genuinely
+     * rebuilt a Hub machine. Returns true if anything was removed.
+     */
+    fun clearPinnedHostKey(host: String? = null): Boolean {
+        return try {
+            val file = java.io.File(
+                com.noslop.app.NoSlopApp.repository.context.filesDir,
+                "ssh_known_hosts"
+            )
+            if (!file.exists()) return false
+            if (host == null) {
+                Logger.info(TAG, "Clearing all pinned SSH host keys")
+                file.delete()
+            } else {
+                val kept = file.readLines().filterNot { it.trim().startsWith("$host ") }
+                val changed = kept.size != file.readLines().size
+                file.writeText(kept.joinToString("\n").let { if (it.isEmpty()) it else it + "\n" })
+                Logger.info(TAG, "Cleared pinned SSH host key for $host", "changed=$changed")
+                changed
+            }
+        } catch (e: Exception) {
+            Logger.error(TAG, "Failed to clear pinned host key: ${e.message}")
+            false
+        }
+    }
+
     suspend fun deployHaiNetHub(
         ip: String,
         user: String,
@@ -28,57 +62,74 @@ object SshDeployer {
         sharedFolder: String,
         identity: CryptoService.IdentityKeys?,
         strategy: OverwriteStrategy = OverwriteStrategy.PROMPT,
-        onLog: (String) -> Unit = {}
+        onLog: (String) -> Unit = {},
+        // NOSLOP_SSH_HOSTKEY_V1
+        // Called on the FIRST connection to a host whose key is not yet pinned.
+        // Return true to pin and continue, false to abort. When null, an unpinned
+        // host is refused (NOSLOP_SSH_HOSTKEY_V2: no trust-on-first-use). A key that has
+        // CHANGED is never routed here — that case is refused unconditionally.
+        onHostKeyPrompt: (suspend (host: String, fingerprint: String) -> Boolean)? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             onLog("Connecting to $user@$ip:22...\n")
             Logger.info(TAG, "Connecting to $user@$ip:22")
 
+            // --- NOSLOP_SSH_HOSTKEY_V1 ---
+            // known_hosts lives in app-private internal storage so pins actually
+            // survive between deployments. The old location (java.io.tmpdir) is
+            // not a stable directory on Android, so nothing was ever pinned.
             val jsch = JSch()
-            
+            val knownHostsFile = java.io.File(
+                com.noslop.app.NoSlopApp.repository.context.filesDir,
+                "ssh_known_hosts"
+            )
+            if (!knownHostsFile.exists()) knownHostsFile.createNewFile()
+            jsch.setKnownHosts(knownHostsFile.absolutePath)
+
+            // --- NOSLOP_SSH_HOSTKEY_V2 ---
+            // Both passes run StrictHostKeyChecking=ask. The probe answers no to
+            // every host-key question and records it; the pinning pass answers
+            // yes only for the fingerprint the user approved. The decision logic
+            // and the JSch 0.2.17 behaviour it depends on are in SshHostKeyPolicy.
+            fun newSession(ui: com.jcraft.jsch.UserInfo): com.jcraft.jsch.Session {
+                val s = jsch.getSession(user, ip, 22)
+                s.setPassword(pass)
+                s.userInfo = ui
+                s.setConfig("StrictHostKeyChecking", "ask")
+                s.serverAliveInterval = 0
+                return s
+            }
+
+            val logSshMessage: (String) -> Unit = { Logger.info(TAG, "SSH Message: $it") }
+
             var connectionAttempts = 0
             var session: com.jcraft.jsch.Session
-            
+            var approvedFingerprint: String? = null
+
             while (true) {
+                val ui: SshHostKeyPolicy.PasswordUserInfo = approvedFingerprint?.let {
+                    SshHostKeyPolicy.PinOnceUserInfo(pass, it, logSshMessage)
+                } ?: SshHostKeyPolicy.ProbeUserInfo(pass, logSshMessage)
                 try {
                     connectionAttempts++
-                    session = jsch.getSession(user, ip, 22)
-                    session.setPassword(pass)
-                    
-                    session.userInfo = object : com.jcraft.jsch.UserInfo {
-                        override fun getPassphrase() = null
-                        override fun getPassword() = pass
-                        override fun promptPassword(message: String) = true
-                        override fun promptPassphrase(message: String) = true
-                        override fun promptYesNo(message: String): Boolean {
-                            Logger.info(TAG, "SSH Host Key Prompt: $message")
-                            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch { onLog("\n[SECURITY] SSH Host Key Fingerprint:\n$message\nAuto-accepting for deployment...\n") }
-                            return true
-                        }
-                        override fun showMessage(message: String) {
-                            Logger.info(TAG, "SSH Message: $message")
-                        }
-                    }
-                    session.setConfig("StrictHostKeyChecking", "ask")
-                    
-                    val knownHostsFile = java.io.File(System.getProperty("java.io.tmpdir"), "noslop_known_hosts")
-                    if (!knownHostsFile.exists()) knownHostsFile.createNewFile()
-                    jsch.setKnownHosts(knownHostsFile.absolutePath)
-                    
-                    session.serverAliveInterval = 0
-                    
+                    session = newSession(ui)
+
                     session.connect(15000)
                     session.timeout = 0 // Remove socket timeout after connection is established
-                    
+                    if (ui is SshHostKeyPolicy.PinOnceUserInfo && ui.accepted > 0) {
+                        Logger.info(TAG, "Pinned approved SSH host key for $ip", "fingerprint=$approvedFingerprint")
+                    }
+
                     // Start manual keepalive to keep NAT alive without dropping connection on missed replies
                     // We open a dummy channel and write to its stdin to generate client-to-server traffic
                     val dummyChannel = session.openChannel("exec") as com.jcraft.jsch.ChannelExec
                     dummyChannel.setCommand("cat > /dev/null")
                     dummyChannel.connect()
                     val dummyOut = dummyChannel.outputStream
-                    
-                    kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
-                        while (session.isConnected) {
+
+                    val keepAliveSession = session
+                    keepAliveScope.launch {
+                        while (keepAliveSession.isConnected) {
                             kotlinx.coroutines.delay(10000)
                             try {
                                 dummyOut.write(0)
@@ -88,13 +139,105 @@ object SshDeployer {
                             }
                         }
                     }
-                    
+
                     break
                 } catch (e: Exception) {
-                    if (connectionAttempts >= 3) throw e
-                    Logger.warn(TAG, "SSH Connection attempt $connectionAttempts failed: ${e.message}. Retrying in 2s...")
-                    withContext(Dispatchers.Main) { onLog("Connection attempt $connectionAttempts failed. Retrying in 2s...\n") }
-                    kotlinx.coroutines.delay(2000)
+                    when (val failure = SshHostKeyPolicy.classifyFailure(e, ui.lastPrompt)) {
+                        // --- The key we pinned no longer matches. Never overridable. ---
+                        SshHostKeyPolicy.Failure.ChangedKey -> {
+                            Logger.error(TAG, "SSH HOST KEY MISMATCH for $ip — refusing to connect")
+                            withContext(Dispatchers.Main) {
+                                onLog(
+                                    "\n[SECURITY] REFUSED: the SSH host key for $ip does not match " +
+                                        "the one NoSlop pinned on a previous deployment.\n" +
+                                        "This is what an interception attempt looks like. It is also what " +
+                                        "a genuine OS reinstall looks like.\n" +
+                                        "Nothing was sent. If you rebuilt this machine yourself, clear the " +
+                                        "pin from Settings and deploy again.\n"
+                                )
+                            }
+                            return@withContext Result.failure(
+                                Exception(
+                                    "SSH host key for $ip has changed since the last deployment. " +
+                                        "Refusing to send your identity. Clear the stored host key if " +
+                                        "you rebuilt this machine."
+                                )
+                            )
+                        }
+
+                        // --- First sight of this host. Confirm, then pin. ---
+                        is SshHostKeyPolicy.Failure.UnknownHost -> {
+                            if (approvedFingerprint != null) {
+                                // The pinning pass was offered a key other than the one
+                                // the user approved (swapped between probe and reconnect).
+                                Logger.error(
+                                    TAG, "SSH host key for $ip changed during confirmation — refusing",
+                                    "approved=$approvedFingerprint offered=${failure.fingerprint}"
+                                )
+                                withContext(Dispatchers.Main) {
+                                    onLog(
+                                        "\n[SECURITY] REFUSED: $ip presented a different host key " +
+                                            "(${failure.fingerprint}) from the one you approved. Nothing was sent.\n"
+                                    )
+                                }
+                                return@withContext Result.failure(
+                                    Exception("SSH host key for $ip changed during confirmation")
+                                )
+                            }
+                            val fingerprint = failure.fingerprint
+                            Logger.info(TAG, "Unpinned SSH host key for $ip", "fingerprint=$fingerprint")
+                            withContext(Dispatchers.Main) {
+                                onLog(
+                                    "\n[SECURITY] First connection to $ip.\n" +
+                                        "Host key fingerprint: $fingerprint\n" +
+                                        "Your SSH password and private identity are about to be sent to " +
+                                        "whoever holds this key. Compare it against the Hub before trusting it.\n"
+                                )
+                            }
+
+                            when (SshHostKeyPolicy.decideUnknownHost(ip, fingerprint, onHostKeyPrompt)) {
+                                is SshHostKeyPolicy.Decision.Approved -> {
+                                    approvedFingerprint = fingerprint
+                                    connectionAttempts-- // the probe is not a failed attempt
+                                    continue
+                                }
+                                SshHostKeyPolicy.Decision.Declined -> {
+                                    Logger.info(TAG, "User rejected SSH host key for $ip")
+                                    withContext(Dispatchers.Main) { onLog("Host key rejected. Deployment cancelled.\n") }
+                                    return@withContext Result.failure(Exception("SSH host key rejected by user"))
+                                }
+                                SshHostKeyPolicy.Decision.NoConfirmationHandler -> {
+                                    // Fail closed: this deploy sends the SSH password and the
+                                    // private identity, so an unconfirmed key is never trusted
+                                    // on first use.
+                                    Logger.warn(TAG, "No host-key confirmation handler supplied — refusing unpinned host $ip")
+                                    withContext(Dispatchers.Main) {
+                                        onLog("Host key could not be confirmed. Deployment cancelled.\n")
+                                    }
+                                    return@withContext Result.failure(
+                                        Exception("SSH host key for $ip is not pinned and could not be confirmed")
+                                    )
+                                }
+                            }
+                        }
+
+                        SshHostKeyPolicy.Failure.UnverifiedRejection -> {
+                            Logger.error(TAG, "SSH host key for $ip rejected without a fingerprint: ${e.message}")
+                            withContext(Dispatchers.Main) {
+                                onLog("\n[SECURITY] Could not verify the SSH host key for $ip. Nothing was sent.\n")
+                            }
+                            return@withContext Result.failure(
+                                Exception("SSH host key for $ip could not be verified")
+                            )
+                        }
+
+                        SshHostKeyPolicy.Failure.NotHostKey -> {
+                            if (connectionAttempts >= 3) throw e
+                            Logger.warn(TAG, "SSH Connection attempt $connectionAttempts failed: ${e.message}. Retrying in 2s...")
+                            withContext(Dispatchers.Main) { onLog("Connection attempt $connectionAttempts failed. Retrying in 2s...\n") }
+                            kotlinx.coroutines.delay(2000)
+                        }
+                    }
                 }
             }
 
@@ -149,6 +292,9 @@ object SshDeployer {
                 rm -f "${'$'}HOME/.cargo/bin/sudo"
                 
                 # Setup transient askpass helper
+                # F19: Restrictive default umask for secret creation
+                umask 077
+
                 cat << 'EOF_ASKPASS' > "${'$'}HOME/.hainet_askpass"
 #!/bin/bash
 echo "${'$'}SUDO_PASS"
@@ -169,9 +315,11 @@ EOF_SHIM
                 chmod 700 "${'$'}HOME/.hainet_deploy_tmp/sudo"
                 export PATH="${'$'}HOME/.hainet_deploy_tmp:${'$'}PATH"
                 
+                DEPLOY_DIR="${'$'}PWD"
                 cleanup() {
                     rm -f "${'$'}HOME/.hainet_askpass"
                     rm -rf "${'$'}HOME/.hainet_deploy_tmp"
+                    rm -f "${'$'}DEPLOY_DIR/gen_tor.py" "${'$'}DEPLOY_DIR/reset_ident.py" "${'$'}DEPLOY_DIR/hai/hub_config.json" "${'$'}DEPLOY_DIR/hs_ed25519_secret_key"
                     unset SUDO_PASS
                     unset SUDO_ASKPASS
                 }
@@ -179,6 +327,51 @@ EOF_SHIM
                 
                 run_sudo() {
                     sudo "${'$'}@"
+                }
+
+                # NOSLOP_HUB_CREATOR_HOSTING_V1: hainet-core publishes the creator identity's onion through
+                # Tor's control interface (ADD_ONION, held only while the Hub runs). The service user gets
+                # Tor's group (control socket and cookie), via a systemd drop-in so no re-login is needed,
+                # and a cookie-authenticated loopback ControlPort where Tor's defaults have no control socket.
+                ensure_tor_control_access() {
+                    TOR_GROUP=${'$'}(getent group debian-tor >/dev/null 2>&1 && echo "debian-tor" || echo "tor")
+                    if getent group "${'$'}TOR_GROUP" >/dev/null 2>&1; then
+                        run_sudo usermod -aG "${'$'}TOR_GROUP" "${'$'}(id -un)" || true
+                        printf '[Service]\nSupplementaryGroups=%s\n' "${'$'}TOR_GROUP" > noslop-tor.conf
+                        run_sudo mkdir -p /etc/systemd/system/hainet-core.service.d
+                        run_sudo mv noslop-tor.conf /etc/systemd/system/hainet-core.service.d/noslop-tor.conf
+                        run_sudo systemctl daemon-reload || true
+                    fi
+                    run_sudo grep -q '^ControlPort' /etc/tor/torrc || run_sudo bash -c "echo 'ControlPort 127.0.0.1:9051' >> /etc/tor/torrc"
+                    run_sudo grep -q '^CookieAuthentication' /etc/tor/torrc || run_sudo bash -c "echo 'CookieAuthentication 1' >> /etc/tor/torrc"
+                    run_sudo grep -q '^CookieAuthFileGroupReadable' /etc/tor/torrc || run_sudo bash -c "echo 'CookieAuthFileGroupReadable 1' >> /etc/tor/torrc"
+                    echo "  Tor control access for the Hub: group ${'$'}TOR_GROUP"
+                }
+
+                setup_tor_hidden_service() {
+                    cat << 'PYEOF' > gen_tor.py
+import base64, sys, os
+os.umask(0o077)
+b64_str = "$expandedSeedB64"
+if not b64_str:
+    sys.exit(0)
+try:
+    expanded = base64.b64decode(b64_str)
+    header = b"== ed25519v1-secret: type0 ==" + bytes([0, 0, 0])
+    with open("hs_ed25519_secret_key", "wb") as f:
+        f.write(header + expanded)
+except Exception as e:
+    print("Error generating tor key:", e)
+PYEOF
+                    python3 gen_tor.py
+                    run_sudo rm -rf /var/lib/tor/hainet/
+                    run_sudo mkdir -p /var/lib/tor/hainet/
+                    run_sudo mv hs_ed25519_secret_key /var/lib/tor/hainet/hs_ed25519_secret_key
+                    TOR_USER=${'$'}(id -u debian-tor >/dev/null 2>&1 && echo "debian-tor" || echo "tor")
+                    run_sudo chown -R ${'$'}TOR_USER:${'$'}TOR_USER /var/lib/tor/hainet/
+                    run_sudo chmod 700 /var/lib/tor/hainet/
+                    run_sudo chmod 600 /var/lib/tor/hainet/hs_ed25519_secret_key
+                    rm -f gen_tor.py
                 }
                 
                 STRATEGY="${strategy.name}"
@@ -203,6 +396,7 @@ EOF_SHIM
                     run_sudo chown -R "${'$'}(id -un):${'$'}(id -gn)" ~/.hainet 2>/dev/null || true
                     cat << EOF > reset_ident.py
 import json, base64, os, sys
+os.umask(0o077)
 try:
     config_b64 = "$configB64"
     config_json = json.loads(base64.b64decode(config_b64).decode('utf-8'))
@@ -236,28 +430,7 @@ EOF
                     # for the new identity instead of showing a passphrase form
                     rm -f ~/.hainet/auth.json
                     
-                    cat << 'PYEOF' > gen_tor.py
-import base64, sys
-b64_str = "$expandedSeedB64"
-if not b64_str:
-    sys.exit(0)
-try:
-    expanded = base64.b64decode(b64_str)
-    header = b"== ed25519v1-secret: type0 ==" + bytes([0, 0, 0])
-    with open("hs_ed25519_secret_key", "wb") as f:
-        f.write(header + expanded)
-except Exception as e:
-    print("Error generating tor key:", e)
-PYEOF
-                    python3 gen_tor.py
-                    run_sudo rm -rf /var/lib/tor/hainet/
-                    run_sudo mkdir -p /var/lib/tor/hainet/
-                    run_sudo mv hs_ed25519_secret_key /var/lib/tor/hainet/hs_ed25519_secret_key
-                    TOR_USER=${'$'}(id -u debian-tor >/dev/null 2>&1 && echo "debian-tor" || echo "tor")
-                    run_sudo chown -R ${'$'}TOR_USER:${'$'}TOR_USER /var/lib/tor/hainet/
-                    run_sudo chmod 700 /var/lib/tor/hainet/
-                    run_sudo chmod 600 /var/lib/tor/hainet/hs_ed25519_secret_key
-                    rm -f gen_tor.py
+                    setup_tor_hidden_service
                     
                     # Ensure full HiddenService block exists in torrc
                     if ! run_sudo grep -q "HiddenServiceDir.*hainet" /etc/tor/torrc; then
@@ -270,6 +443,7 @@ PYEOF
                         run_sudo sed -i '/HiddenServicePort 8080/a HiddenServicePort 9999 127.0.0.1:9999' /etc/tor/torrc
                     fi
                     
+                    ensure_tor_control_access
                     run_sudo systemctl restart tor || true
                     run_sudo systemctl restart hainet-core.service || true
                     
@@ -287,9 +461,6 @@ PYEOF
                     
                     echo "Pulling latest changes from Git..."
                     git pull || (git fetch origin && git reset --hard origin/master) || true
-                    
-                    # Apply Antigravity dynamic patches to the freshly cloned/updated repo!
-
                     
                     export PATH="${'$'}HOME/.cargo/bin:${'$'}PATH"
                     
@@ -318,6 +489,8 @@ PYEOF
                         exit ${'$'}CARGO_EXIT
                     fi
                     
+                    ensure_tor_control_access
+                    run_sudo systemctl restart tor || true
                     run_sudo systemctl restart hainet-core.service
                     
                     # Ensure full HiddenService block exists in torrc for existing deployments
@@ -360,25 +533,70 @@ PYEOF
 
                 # Step 0: Ensure essential build tools are present
                 echo '[STEP 0/5] Checking build prerequisites...'
-                NEED_INSTALL=""
-                command -v cc &> /dev/null || NEED_INSTALL="yes"
-                command -v git &> /dev/null || NEED_INSTALL="yes"
-                command -v curl &> /dev/null || NEED_INSTALL="yes"
-                command -v cmake &> /dev/null || NEED_INSTALL="yes"
-                command -v npm &> /dev/null || NEED_INSTALL="yes"
-                
-                if [ -n "${'$'}NEED_INSTALL" ]; then
-                    echo '  Installing build-essential, git, curl, pkg-config, libssl-dev, cmake, nodejs, npm, python3-venv...'
-                    
+                # Only what is missing gets installed. Reinstalling a tool the server already has from another
+                # source (e.g. Node.js from NodeSource, whose nodejs conflicts with the distribution's npm) can fail.
+                MISSING=""
+                command -v cc &> /dev/null || MISSING="${'$'}MISSING cc"
+                command -v git &> /dev/null || MISSING="${'$'}MISSING git"
+                command -v curl &> /dev/null || MISSING="${'$'}MISSING curl"
+                command -v cmake &> /dev/null || MISSING="${'$'}MISSING cmake"
+                command -v npm &> /dev/null || MISSING="${'$'}MISSING node"
+                # hainet-persona's build script needs protoc; openssl-sys needs pkg-config and the OpenSSL headers.
+                command -v protoc &> /dev/null || MISSING="${'$'}MISSING protoc"
+                command -v pkg-config &> /dev/null || MISSING="${'$'}MISSING pkgconfig"
+                pkg-config --exists openssl 2> /dev/null || MISSING="${'$'}MISSING openssl"
+                python3 -c 'import ensurepip' &> /dev/null || MISSING="${'$'}MISSING venv"
+
+                # Package names for each missing tool, per package manager (apt, dnf or pacman).
+                packages_for() {
+                    for TOOL in ${'$'}MISSING; do
+                        case "${'$'}1:${'$'}TOOL" in
+                            apt:cc) echo build-essential ;;
+                            dnf:cc) echo gcc gcc-c++ make ;;
+                            pacman:cc) echo base-devel ;;
+                            *:git) echo git ;;
+                            *:curl) echo curl ;;
+                            *:cmake) echo cmake ;;
+                            *:node) echo nodejs npm ;;
+                            pacman:protoc) echo protobuf ;;
+                            *:protoc) echo protobuf-compiler ;;
+                            apt:pkgconfig) echo pkg-config ;;
+                            dnf:pkgconfig) echo pkgconfig ;;
+                            pacman:pkgconfig) echo pkgconf ;;
+                            apt:openssl) echo libssl-dev ;;
+                            dnf:openssl) echo openssl-devel ;;
+                            pacman:openssl) echo openssl ;;
+                            apt:venv) echo python3-venv ;;
+                            dnf:venv) echo python3 ;;
+                            pacman:venv) echo python ;;
+                        esac
+                    done
+                }
+
+                if [ -n "${'$'}MISSING" ]; then
                     if command -v apt-get &> /dev/null; then
-                        run_sudo apt-get update -qq
-                        run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl pkg-config libssl-dev protobuf-compiler cmake nodejs npm python3-venv
+                        PKGS=${'$'}(packages_for apt | tr '\n' ' ')
+                        echo "  Installing: ${'$'}PKGS"
+                        # One broken third-party source (e.g. an expired signing key) must not stop the install:
+                        # the distribution's own package lists are usually still fine.
+                        if ! run_sudo apt-get update -qq; then
+                            echo '  [WARN] apt-get update reported errors (see above); installing from the package lists this server already has.'
+                        fi
+                        if ! run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${'$'}PKGS; then
+                            echo "[ERROR] Could not install: ${'$'}PKGS"
+                            echo '        Fix the package sources reported above (or install these by hand), then deploy again.'
+                            exit 1
+                        fi
                     elif command -v dnf &> /dev/null; then
-                        run_sudo dnf install -y gcc gcc-c++ make git curl openssl-devel pkgconfig protobuf-compiler cmake nodejs npm python3
+                        PKGS=${'$'}(packages_for dnf | tr '\n' ' ')
+                        echo "  Installing: ${'$'}PKGS"
+                        run_sudo dnf install -y ${'$'}PKGS
                     elif command -v pacman &> /dev/null; then
-                        run_sudo pacman -Sy --noconfirm base-devel git curl openssl pkgconf protobuf cmake nodejs npm python
+                        PKGS=${'$'}(packages_for pacman | tr '\n' ' ')
+                        echo "  Installing: ${'$'}PKGS"
+                        run_sudo pacman -Sy --noconfirm ${'$'}PKGS
                     else
-                        echo '[ERROR] Unsupported package manager. Please install dependencies manually.'
+                        echo "[ERROR] Unsupported package manager. Please install these by hand:${'$'}MISSING"
                         exit 1
                     fi
                     echo '  Build tools installed.'
@@ -415,13 +633,15 @@ PYEOF
                 
                 # Step 3: Write config from base64 payload
                 echo '[STEP 3/5] Writing hub configuration...'
+                touch hai/hub_config.json
+                chmod 600 hai/hub_config.json
                 echo "$configB64" | base64 -d > hai/hub_config.json
                 echo "  Config written (${'$'}(wc -c < hai/hub_config.json) bytes)"
                 
                 # Pre-create /etc/hainet and /var/lib/hainet so the installer doesn't fail with permissions errors
                 run_sudo mkdir -p /etc/hainet /var/lib/hainet
                 run_sudo chown -R "${'$'}(id -un):${'$'}(id -gn)" /etc/hainet /var/lib/hainet
-                run_sudo chmod 777 /var/lib/hainet
+                run_sudo chmod 700 /var/lib/hainet
                 echo ""
                 
                 # Step 4: Run the seed installer
@@ -526,28 +746,7 @@ EOF
                 run_sudo apt-get update -qq >/dev/null 2>&1 || true
                 run_sudo apt-get install -y -qq tor >/dev/null 2>&1 || true
                 
-                cat << 'PYEOF' > gen_tor.py
-import base64, sys
-b64_str = "$expandedSeedB64"
-if not b64_str:
-    sys.exit(0)
-try:
-    expanded = base64.b64decode(b64_str)
-    header = b"== ed25519v1-secret: type0 ==" + bytes([0, 0, 0])
-    with open("hs_ed25519_secret_key", "wb") as f:
-        f.write(header + expanded)
-except Exception as e:
-    print("Error generating tor key:", e)
-PYEOF
-                python3 gen_tor.py
-                
-                run_sudo rm -rf /var/lib/tor/hainet/
-                run_sudo mkdir -p /var/lib/tor/hainet/
-                run_sudo mv hs_ed25519_secret_key /var/lib/tor/hainet/hs_ed25519_secret_key
-                TOR_USER=${'$'}(id -u debian-tor >/dev/null 2>&1 && echo "debian-tor" || echo "tor")
-                run_sudo chown -R ${'$'}TOR_USER:${'$'}TOR_USER /var/lib/tor/hainet/
-                run_sudo chmod 700 /var/lib/tor/hainet/
-                run_sudo chmod 600 /var/lib/tor/hainet/hs_ed25519_secret_key
+                setup_tor_hidden_service
                 
                 echo "${identity?.onionAddress ?: ""}" > onion.txt
                 run_sudo mv onion.txt /var/lib/hainet/onion.txt
@@ -575,8 +774,10 @@ PYEOF
                 run_sudo rm -f /var/lib/tor/state
                 run_sudo rm -f /var/lib/tor/sr-state
                 run_sudo rm -rf /var/lib/tor/diff-cache
+                ensure_tor_control_access
                 run_sudo systemctl start tor@default || true
                 run_sudo systemctl start tor || true
+                run_sudo systemctl restart hainet-core.service || true
                 
                 echo '  Tor Hidden Service configured!'
                 # --- END TOR SETUP ---

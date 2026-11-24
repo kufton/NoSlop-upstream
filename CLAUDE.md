@@ -30,7 +30,7 @@ This repo is worked on from two machines: Kaleb's MacBook Air, and an always-on 
 
 The docs disagree about which is canonical. `README.md` and the pause notice at the top of `docs/MIGRATION.md` are current: `app/` ships. The body of `docs/MIGRATION.md` ("`app/` is read-only reference") and its all-green status table are not.
 
-The two must stay **wire-compatible**: an iOS/JVM node from `mvp/` talks to Android nodes from `app/`. A change to packet JSON keys or to a signed-string format has to land in both `Packets.kt` files and both sets of wire tests, and needs an ADR in `docs/migration/DECISIONS.md`.
+The two must stay **wire-compatible**: an iOS/JVM node from `mvp/` talks to Android nodes from `app/`. A change to packet JSON keys or to a signed-string format has to land in both `Packets.kt` files and both sets of wire tests, and needs an ADR in `docs/archived/migration/DECISIONS.md`.
 
 ## Commands
 
@@ -40,9 +40,9 @@ Toolchain: Gradle 9.4.1, AGP 9.2.1, Kotlin 2.2.10, daemon JVM 21 (auto-provision
 
 ```bash
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
-./gradlew :app:testDebugUnitTest        # JVM unit tests (JUnit4, MockK, Robolectric)
-./gradlew :app:testDebugUnitTest --tests "com.noslop.app.util.MediaIdsTest"
-./gradlew :app:testDebugUnitTest --tests "com.noslop.app.mesh.WireProtocolTest.someMethod"
+./gradlew :app:testGithubDebugUnitTest  # JVM unit tests (JUnit4, MockK, Robolectric); flavours are github and play
+./gradlew :app:testGithubDebugUnitTest --tests "com.noslop.app.crypto.CryptoKeyParsingTest"
+./gradlew :app:testGithubDebugUnitTest --tests "com.noslop.app.mesh.WireProtocolTest.someMethod"
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -91,7 +91,7 @@ Wiring is manual, with no DI framework. `NoSlopApp` holds `NoSlopApp.repository`
 
 **Network routing invariant:** mesh traffic always goes through Tor. Clearnet traffic must go through `HttpClientProvider.activeClearnetClient`, which honours the user's "route clearnet through Tor" setting (on by default). Creating a bare `OkHttpClient`, or loading a URL in a WebView without the proxy, is a privacy leak. Tor-dependent work waits for bootstrap and aborts; it never falls back to a direct connection.
 
-**Media:** `MediaManager` transfers files as chunks over the mesh and stores them under the app's files dir; `MediaProxyService` serves them to ExoPlayer and Coil over a local HTTP port. Media ids arrive from remote peers and become filenames, so every id→`File` conversion must go through `util/MediaIds.kt`.
+**Media:** `MediaManager` transfers files as chunks over the mesh and stores them under the app's files dir; `MediaProxyService` serves them to ExoPlayer and Coil over a local HTTP port. Media ids arrive from remote peers and become filenames, so every id→`File` conversion must go through `MediaManager.isValidMediaId` and its `isPathInDirectory` check.
 
 **Identity:** an Ed25519 signing key plus an X25519 key, a derived onion address and a tripcode. Keys live in `EncryptedSharedPreferences` via `IdentityRepository`. DMs are X25519 → SHA3-256 → ChaCha20-Poly1305 with no ratchet; group messages are fanned out per member.
 
@@ -111,8 +111,8 @@ Rules from `docs/MIGRATION.md` and `docs/migration/README.md`:
 ## Conventions and gotchas
 
 - **`NOSLOP_<NAME>_V<n>` markers.** Non-obvious fixes in `app/` carry a comment tag such as `NOSLOP_CONDITIONAL_SIGNING_V1` that is cross-referenced from `docs/TECHNICAL_REFERENCE.md` (§16 and §17). Grep the tag to find the rationale, keep the tag when editing that code, and add one for a new fix of the same kind.
-- **Translations.** Every user-facing string goes through `LanguageManager`: `"Text".tr` in Compose, `LanguageManager.translate("Text")` elsewhere. Add each new key to both `app/src/main/assets/languages/content_en.json` and `content_hu.json`. Never put a Kotlin string template inside the key; use `"{count} members".tr.replace("{count}", n.toString())`.
-- **Room migrations.** The database is at version 12 with explicit migrations 1→12 in `NoSlopDatabase.kt`. A schema change needs a version bump and a new `Migration`. A destructive fallback wipes the user's peers and posts.
+- **Translations.** Every user-facing string goes through `LanguageManager`: `"Text".tr` in Compose, `LanguageManager.translate("Text")` elsewhere. Add each new key to every `app/src/main/assets/languages/content_*.json` (21 languages; sorted keys, 2-space indent). Never put a Kotlin string template inside the key; use `"{count} members".tr.replace("{count}", n.toString())`.
+- **Room migrations.** The database is at version 21 (SQLCipher-encrypted) with explicit migrations in `NoSlopDatabase.kt`. A schema change needs a version bump and a new `Migration`. A destructive fallback wipes the user's peers and posts.
 - **`.gitignore` ignores `*.py` and `*.sh`.** The tracked scripts were force-added; a new script needs `git add -f` or it silently stays on one machine.
 - **Device logs** (`tmp_logs/`, `*.logcat`) contain onion addresses and peer keys and must never be committed. `SHOW_SENSITIVE_LOGS` is on in debug builds only.
 - **`tests/` at the repo root is not a test suite.** It holds ad hoc YouTube/proxy probe scripts. Real tests are in `app/src/test` and `mvp/composeApp/src/*Test`.

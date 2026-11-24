@@ -45,16 +45,31 @@ object FeedParser {
     fun fetchAndParse(feedUrl: String, sourceId: String): List<FeedItem> {
         return try {
             Logger.info(TAG, "Fetching feed contents from: $feedUrl")
-            val request = okhttp3.Request.Builder()
-                .url(feedUrl)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                .build()
+            // NOSLOP_HONEST_USER_AGENT_V1 — NoSlop names itself. A site that refuses that gets one retry
+            // as a browser, and is remembered for this run. Reddit RSS stays as it was (owner, 2026-11-12).
+            val host = com.noslop.app.net.NoSlopUserAgent.hostOf(feedUrl)
+            val asBrowser = isRedditFeedUrl(feedUrl) || com.noslop.app.net.NoSlopUserAgent.needsBrowser(host)
+            var response = fetchFeed(feedUrl, if (asBrowser) com.noslop.app.net.NoSlopUserAgent.BROWSER else com.noslop.app.net.NoSlopUserAgent.value)
+            if (!asBrowser && com.noslop.app.net.NoSlopUserAgent.shouldRetryAsBrowser(response.code)) {
+                Logger.warn(TAG, "$host refused NoSlop's User-Agent (HTTP ${response.code}); retrying as a browser")
+                response.close()
+                com.noslop.app.net.NoSlopUserAgent.rememberNeedsBrowser(host)
+                response = fetchFeed(feedUrl, com.noslop.app.net.NoSlopUserAgent.BROWSER)
+            }
 
-            com.noslop.app.net.HttpClientProvider.activeClearnetClient.newCall(request).execute().use { response ->
+            response.use { response ->
                 if (response.isSuccessful && response.body != null) {
                     Logger.info(TAG, "Successfully fetched feed: $feedUrl (HTTP ${response.code})")
-                    response.body!!.byteStream().use { stream ->
-                        parseStream(stream, sourceId, feedUrl)
+                    if (isRedditFeedUrl(feedUrl)) {
+                        // NOSLOP_FEED_TYPES_V1 — the same posts reach the Reddit API categories, read by
+                        // RedditApiClient. One parser keeps one id per post, and one set of rules.
+                        val page = com.noslop.app.feeds.api.RedditApiClient.parseRssListing(response.body!!.string(), sourceId)
+                        if (page == null) Logger.warn(TAG, "Reddit feed for $sourceId was not a feed")
+                        page?.items ?: emptyList()
+                    } else {
+                        response.body!!.byteStream().use { stream ->
+                            parseStream(stream, sourceId, feedUrl)
+                        }
                     }
                 } else {
                     Logger.warn(TAG, "Server returned HTTP ${response.code} for $feedUrl. Response: ${response.message}")
@@ -66,6 +81,11 @@ object FeedParser {
             emptyList()
         }
     }
+
+    private fun fetchFeed(feedUrl: String, userAgent: String): okhttp3.Response =
+        com.noslop.app.net.HttpClientProvider.activeClearnetClient.newCall(
+            okhttp3.Request.Builder().url(feedUrl).header("User-Agent", userAgent).build()
+        ).execute()
 
     /**
      * Parse feed inputs using Android XmlPullParser (handling RSS & Atom formats)
@@ -79,6 +99,7 @@ object FeedParser {
 
             var eventType = parser.eventType
             var isAtom = false
+            val photoStream = isPhotoStreamFeed(sourceId, feedUrl) // NOSLOP_FEED_TYPES_V1
 
             while (eventType != XmlPullParser.END_DOCUMENT) {
                 val name = parser.name
@@ -86,9 +107,9 @@ object FeedParser {
                     if (name.equals("feed", ignoreCase = true)) {
                         isAtom = true
                     } else if (name.equals("item", ignoreCase = true) && !isAtom) {
-                        list.add(parseRssItem(parser, sourceId))
+                        list.add(parseRssItem(parser, sourceId, photoStream))
                     } else if (name.equals("entry", ignoreCase = true) && isAtom) {
-                        list.add(parseAtomEntry(parser, sourceId))
+                        list.add(parseAtomEntry(parser, sourceId, photoStream))
                     }
                 }
                 eventType = parser.next()
@@ -136,7 +157,7 @@ object FeedParser {
         }
     }
 
-    private fun parseRssItem(parser: XmlPullParser, sourceId: String): FeedItem {
+    private fun parseRssItem(parser: XmlPullParser, sourceId: String, photoStream: Boolean = false): FeedItem {
         var title = ""
         var link = ""
         var author: String? = null
@@ -146,6 +167,7 @@ object FeedParser {
         var mediaUrl: String? = null
         var mediaType: String? = null
         var thumbnailUrl: String? = null
+        val photoTags = mutableListOf<String>() // NOSLOP_FLICKR_INTERESTS_V1
 
         var eventType = parser.next()
         while (!(eventType == XmlPullParser.END_TAG && parser.name.equals("item", ignoreCase = true))) {
@@ -168,6 +190,14 @@ object FeedParser {
                             val derivedType = getMediaType(encUrl, encType)
                             if (derivedType == "image") {
                                 if (thumbnailUrl == null) thumbnailUrl = encUrl
+                                // NOSLOP_FEED_TYPES_V1 — in a photo stream the image is the item itself.
+                                if (photoStream && mediaUrl == null) {
+                                    mediaUrl = encUrl
+                                    mediaType = "image"
+                                }
+                            } else if (photoStream && derivedType == "video") {
+                                // NOSLOP_FLICKR_INTERESTS_V1 — Flickr serves its videos only to signed-in
+                                // sessions, so they never play; the item stays a photo.
                             } else {
                                 mediaUrl = encUrl
                                 mediaType = derivedType
@@ -193,6 +223,10 @@ object FeedParser {
                             thumbnailUrl = groupResult.first // Use video URL as thumb fallback or thumbnail from group
                         }
                     }
+                    "media:category", "category" -> {
+                        // NOSLOP_FLICKR_INTERESTS_V1 — a photo's tags, kept for search and filtering.
+                        if (photoStream) photoTags += readText(parser).trim() else skip(parser)
+                    }
                     else -> skip(parser)
                 }
             }
@@ -204,6 +238,13 @@ object FeedParser {
         if (cleanedDesc.trim().equals("Comments", ignoreCase = true) || cleanedDesc.trim().equals("Comment", ignoreCase = true)) {
             cleanedDesc = ""
             description = ""
+        }
+        val tagLine = photoTags.filter { it.isNotEmpty() }.joinToString(" ").take(300)
+        if (tagLine.isNotEmpty()) cleanedDesc = (if (cleanedDesc.isBlank()) "" else "$cleanedDesc\n") + "Tags: $tagLine"
+        if (photoStream && mediaUrl == null && thumbnailUrl != null) {
+            // A photo stream item whose only media was a video: show its still.
+            mediaUrl = thumbnailUrl
+            mediaType = "image"
         }
         val id = guid.ifBlank { link.ifBlank { title + pubDateStr } }
 
@@ -231,7 +272,7 @@ object FeedParser {
         )
     }
 
-    private fun parseAtomEntry(parser: XmlPullParser, sourceId: String): FeedItem {
+    private fun parseAtomEntry(parser: XmlPullParser, sourceId: String, photoStream: Boolean = false): FeedItem {
         var title = ""
         var link = ""
         var authorStr: String? = null
@@ -256,6 +297,11 @@ object FeedParser {
                             val derivedType = getMediaType(href, type)
                             if (derivedType == "image") {
                                 if (thumbnailUrl == null) thumbnailUrl = href
+                                // NOSLOP_FEED_TYPES_V1 — in a photo stream the image is the item itself.
+                                if (photoStream && mediaUrl == null) {
+                                    mediaUrl = href
+                                    mediaType = "image"
+                                }
                             } else {
                                 mediaUrl = href
                                 mediaType = derivedType
@@ -282,6 +328,11 @@ object FeedParser {
                             val derivedType = getMediaType(encUrl, encType)
                             if (derivedType == "image") {
                                 if (thumbnailUrl == null) thumbnailUrl = encUrl
+                                // NOSLOP_FEED_TYPES_V1 — in a photo stream the image is the item itself.
+                                if (photoStream && mediaUrl == null) {
+                                    mediaUrl = encUrl
+                                    mediaType = "image"
+                                }
                             } else {
                                 mediaUrl = encUrl
                                 mediaType = derivedType
@@ -406,13 +457,7 @@ object FeedParser {
         }
     }
 
-    fun stripHtml(html: String): String {
-        return try {
-            android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim()
-        } catch (e: Exception) {
-            html.replace(Regex("<[^>]*>"), " ").trim()
-        }
-    }
+    fun stripHtml(html: String): String = com.noslop.app.feeds.api.stripHtml(html)
 
     private fun extractFirstImage(html: String): String? {
         if (html.isBlank()) return null
@@ -451,99 +496,5 @@ object FeedParser {
         return clean
     }
 
-    /**
-     * RSS Auto-Discovery: Given a URL that may be a website landing page rather than a
-     * direct feed URL, fetch the HTML and look for `<link rel="alternate" type="application/rss+xml">`
-     * or `<link rel="alternate" type="application/atom+xml">` tags.
-     */
-    fun resolveRssUrl(inputUrl: String): String {
-        try {
-            Logger.info(TAG, "Attempting RSS auto-discovery for: $inputUrl")
-            val request = okhttp3.Request.Builder()
-                .url(inputUrl)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                .build()
 
-            val response = com.noslop.app.net.HttpClientProvider.activeClearnetClient.newCall(request).execute()
-            if (!response.isSuccessful || response.body == null) {
-                Logger.warn(TAG, "RSS discovery failed: HTTP ${response.code} for $inputUrl")
-                response.close()
-                return inputUrl
-            }
-
-            val contentType = response.header("Content-Type", "") ?: ""
-
-            // If the server already returns XML/RSS content, it's a direct feed URL
-            if (contentType.contains("xml") || contentType.contains("rss") || contentType.contains("atom")) {
-                Logger.info(TAG, "URL is already a direct feed (Content-Type: $contentType)")
-                response.close()
-                return inputUrl
-            }
-
-            // Otherwise, scan the HTML <head> for alternate feed links
-            val html = response.body!!.string()
-
-            // Look for RSS link tags
-            val rssPattern = Regex(
-                """<link[^>]+type\s*=\s*['"]application/(rss|atom)\+xml['"][^>]+href\s*=\s*['"]([^'"]+)['"]""",
-                RegexOption.IGNORE_CASE
-            )
-            val rssMatch = rssPattern.find(html)
-            if (rssMatch != null) {
-                val feedHref = rssMatch.groupValues[2]
-                val resolvedUrl = if (feedHref.startsWith("http")) {
-                    feedHref
-                } else {
-                    // Resolve relative URL against the base
-                    val base = java.net.URL(inputUrl)
-                    java.net.URL(base, feedHref).toString()
-                }
-                Logger.info(TAG, "Discovered feed URL: $resolvedUrl (from $inputUrl)")
-                return resolvedUrl
-            }
-
-            // Also try reversed attribute order: href before type
-            val altPattern = Regex(
-                """<link[^>]+href\s*=\s*['"]([^'"]+)['"][^>]+type\s*=\s*['"]application/(rss|atom)\+xml['"]""",
-                RegexOption.IGNORE_CASE
-            )
-            val altMatch = altPattern.find(html)
-            if (altMatch != null) {
-                val feedHref = altMatch.groupValues[1]
-                val resolvedUrl = if (feedHref.startsWith("http")) {
-                    feedHref
-                } else {
-                    val base = java.net.URL(inputUrl)
-                    java.net.URL(base, feedHref).toString()
-                }
-                Logger.info(TAG, "Discovered feed URL (alt pattern): $resolvedUrl (from $inputUrl)")
-                return resolvedUrl
-            }
-
-            // Common well-known feed path conventions as a last resort
-            val commonPaths = listOf("/feed", "/rss", "/feed.xml", "/rss.xml", "/atom.xml", "/index.xml")
-            for (path in commonPaths) {
-                try {
-                    val candidateUrl = inputUrl.trimEnd('/') + path
-                    val probeReq = okhttp3.Request.Builder()
-                        .url(candidateUrl)
-                        .header("User-Agent", "Mozilla/5.0")
-                        .build()
-                    com.noslop.app.net.HttpClientProvider.activeClearnetClient.newCall(probeReq).execute().use { probeResp ->
-                        val probeType = probeResp.header("Content-Type", "") ?: ""
-                        if (probeResp.isSuccessful && (probeType.contains("xml") || probeType.contains("rss") || probeType.contains("atom"))) {
-                            Logger.info(TAG, "Discovered feed at well-known path: $candidateUrl")
-                            return candidateUrl
-                        }
-                    }
-                } catch (_: Exception) { /* skip failed probes */ }
-            }
-
-            Logger.warn(TAG, "No RSS/Atom feed discovered for $inputUrl. Using original URL.")
-            return inputUrl
-        } catch (e: Exception) {
-            Logger.error(TAG, "RSS discovery exception for $inputUrl: ${e.message}")
-            return inputUrl
-        }
-    }
 }

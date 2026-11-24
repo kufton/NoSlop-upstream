@@ -58,6 +58,9 @@ fun QRShareSheet(
     localKeys: CryptoService.IdentityKeys,
     dmStep: Int = 4,
     viewModel: com.noslop.app.ui.NoSlopViewModel? = null,
+    title: String = "My Contact Card".tr,
+    subtitle: String? = null,
+    isCreator: Boolean = false,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -65,13 +68,16 @@ fun QRShareSheet(
 
     // Prepare JSON payload for the QR code
     val qrPayload = remember(localKeys) {
-        val payloadMap = mapOf(
+        val payloadMap = mutableMapOf(
             "handle" to localKeys.displayName,
             "publicKey" to localKeys.publicKeyB64,
             "encPublicKey" to localKeys.encPublicKeyB64,
             "onionAddress" to localKeys.onionAddress
         )
-        Gson().toJson(payloadMap)
+        if (isCreator) {
+            payloadMap["isCreator"] = "true"
+        }
+        com.noslop.app.util.Json.gson.toJson(payloadMap)
     }
 
     // Generate high-contrast, thematic QR code bitmap
@@ -121,7 +127,7 @@ fun QRShareSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "My Contact Card".tr,
+                        text = title,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = TextLight
@@ -162,10 +168,42 @@ fun QRShareSheet(
                     textAlign = TextAlign.Center
                 )
 
+                // D10: our own safety fingerprint, for contacts to compare with what they see for us.
+                val ownFingerprint = remember(localKeys) {
+                    CryptoService.deriveSafetyFingerprint(localKeys.publicKeyB64, localKeys.encPublicKeyB64)
+                }
+                if (ownFingerprint != null) {
+                    // D10b: the check code people compare when they approve your request.
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Check code: {code}".tr.replace("{code}", ownFingerprint.take(9)),
+                        color = TextLight,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Your safety fingerprint".tr,
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = ownFingerprint,
+                        color = TextLight,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = "Companion nodes can scan this QR code or use your raw identity string to handshake and synchronize with you over Tor SOCKS5.".tr,
+                    text = subtitle ?: "Companion nodes can scan this QR code or use your raw identity string to handshake and synchronize with you over Tor SOCKS5.".tr,
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted,
                     textAlign = TextAlign.Center,

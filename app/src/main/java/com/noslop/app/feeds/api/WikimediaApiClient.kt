@@ -29,7 +29,7 @@ import okhttp3.Request
 object WikimediaApiClient {
 
     private const val TAG = "WIKIMEDIA_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
     private var lastContinueToken: String? = null
@@ -87,33 +87,43 @@ object WikimediaApiClient {
         query: String,
         sourceId: String = "api-wikimedia-featured",
         limit: Int = 20
-    ): List<FeedItem> {
-        if (query.isBlank()) return fetchFeaturedPictures(sourceId)
+    ): List<FeedItem> = searchImagesPage(query, 1, sourceId, limit).items
+
+    /** E5s2: one page of [searchImages] (pages numbered from 1; Commons pages by result offset). */
+    suspend fun searchImagesPage(
+        query: String,
+        page: Int,
+        sourceId: String = "api-wikimedia-featured",
+        limit: Int = 20
+    ): SourcePage {
+        if (query.isBlank()) return SourcePage(fetchFeaturedPictures(sourceId), hasMore = false)
         return try {
             val q = java.net.URLEncoder.encode("$query filetype:bitmap", "UTF-8")
             val url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
-                      "&gsrsearch=$q&gsrnamespace=6&gsrlimit=$limit" +
+                      "&gsrsearch=$q&gsrnamespace=6&gsrlimit=$limit" + (if (page > 1) "&gsroffset=${(page - 1) * limit}" else "") +
                       "&prop=imageinfo&iiprop=url|extmetadata|mime|size&iiurlwidth=" + thumbWidthForQuality() + "&format=json"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val body = client.newCall(request).execute().use { res ->
                 if (!res.isSuccessful) {
                     Logger.warn(TAG, "Wikimedia search returned ${res.code}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
                 res.body?.string()
-            } ?: return emptyList()
+            } ?: return SourcePage.failed()
 
-            val items = parsePages(gson.fromJson(body, JsonObject::class.java), sourceId)
-            Logger.info(TAG, "Wikimedia search '$query': ${items.size} items")
-            items
+            val root = gson.fromJson(body, JsonObject::class.java)
+            val items = parsePages(root, sourceId)
+            Logger.info(TAG, "Wikimedia search '${Logger.redact(query)}': ${items.size} items" + pageSuffix(page))
+            // Commons names the offset of the next page in "continue" while there is one.
+            SourcePage(items, hasMore = root.getAsJsonObject("continue")?.has("gsroffset") == true)
         } catch (e: Exception) {
             Logger.error(TAG, "Wikimedia search failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 
@@ -155,7 +165,7 @@ object WikimediaApiClient {
                     title = title.removePrefix("File:").substringBeforeLast("."),
                     url = descriptionUrl,
                     author = cleanArtist,
-                    excerpt = cleanDesc.take(200),
+                    excerpt = listOfNotNull(metadata?.getAsJsonObject("LicenseShortName")?.get("value")?.asString?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim() }?.takeIf { it.isNotBlank() }, cleanDesc.takeIf { it.isNotBlank() }).joinToString(" · ").take(200), // NOSLOP_SOURCE_CREDIT_V1: licence first
                     thumbnailUrl = thumbUrl,
                     publishedAt = 0L,
                     mediaUrl = thumbUrl,
@@ -190,7 +200,7 @@ object WikimediaApiClient {
             val request = Request.Builder()
                 .url(url)
                 // Wikimedia's UA policy asks for a descriptive agent with contact info.
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val response = client.newCall(request).execute()
@@ -248,7 +258,7 @@ object WikimediaApiClient {
                         title = title.removePrefix("File:").substringBeforeLast("."),
                         url = descriptionUrl,
                         author = cleanArtist,
-                        excerpt = cleanDesc.take(200),
+                        excerpt = listOfNotNull(metadata?.getAsJsonObject("LicenseShortName")?.get("value")?.asString?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim() }?.takeIf { it.isNotBlank() }, cleanDesc.takeIf { it.isNotBlank() }).joinToString(" · ").take(200), // NOSLOP_SOURCE_CREDIT_V1: licence first
                         thumbnailUrl = thumbUrl,
                         // --- NOSLOP_TOR_MIX_V1 --- 0L = undated, not "brand new"
                         publishedAt = 0L,

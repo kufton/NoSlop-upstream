@@ -5,180 +5,227 @@
 </p>
 
 <p align="center">
-  <img alt="Build Status" src="https://img.shields.io/badge/Build-Passing-brightgreen?style=for-the-badge">
-  <img alt="Status" src="https://img.shields.io/badge/Status-Iteration_3_Live-orange?style=for-the-badge">
-  <img alt="Network" src="https://img.shields.io/badge/Network-HUBs_/_HAI--Net-blue?style=for-the-badge">
+  <img alt="Status" src="https://img.shields.io/badge/Status-v0.8.2--alpha-orange?style=for-the-badge">
+  <img alt="Privacy" src="https://img.shields.io/badge/Privacy-Tor_Default_(Toggleable)-blueviolet?style=for-the-badge&logo=torproject">
+  <img alt="Network" src="https://img.shields.io/badge/Network-HAI--Net_/_HUBs-blue?style=for-the-badge">
   <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0-purple?style=for-the-badge">
 </p>
 
 ---
 
-## What is NoSlop?
+## 💡 What is NoSlop?
 
-**NoSlop** is a privacy-first Android app for consuming content and communicating with people — without servers, trackers, or algorithmic manipulation. (A Kotlin Multiplatform port lives in `mvp/` but is not yet part of the build; `app/` is what ships.)
+**NoSlop** is a sovereign, privacy-first Android app for **peer-to-peer chat and social sharing over [Tor](https://www.torproject.org/)**: end-to-end encrypted direct messages and group chats, friends-only sharing, and public broadcasts from creators on the mesh. Tor relays carry the traffic, but no server holds your identity, your data or your choices. Alongside it, a built-in, tracker-free **clearnet aggregator** lets you read the open web in the same app, with no algorithm, and bring what you find to your friends over the mesh.
 
-It combines a **tracker-free content aggregator** (RSS/Atom from YouTube, TikTok, and the open web) with a **serverless encrypted social layer** powered by Tor and our daisy-chain-gossip framework. Your identity is a cryptographic keypair that lives only on your device — no account, no email, no phone number.
+There are **no accounts**, **no emails**, **no phone numbers**, and **zero algorithmic slop**. Your identity is an Ed25519/X25519 cryptographic keypair generated on your device. Chatting and connecting with friends or creators happens directly through peer-to-peer Tor hidden services (`.onion`).
 
-**Tor routing.** Mesh traffic always goes over Tor — there is no clearnet path for it. Feed, media, search and stream-resolution traffic is routed through Tor whenever the *Route clearnet through Tor* setting is on, which is the default; turning it off is a deliberate user choice. This now includes the update check against `noslop.me` / the GitHub releases API and the APK download itself: both wait for Tor to finish bootstrapping and abort rather than fall back to a direct connection. If Tor never comes up, the update check is skipped and told to you, not silently routed around.
+**The mesh is the point, and the aggregator is a way into it.** Chat, group chat, friends-only sharing and creator broadcasts are what NoSlop is for, and the mesh is where I hope the content people care about will live: a direct, unaltered link between creator and reader, controlled by both. The aggregator is built in because I wanted to read the open web without other apps and without trackers, and it gives a new install, or a small circle of friends, something worth opening on day one. As more creators join (by running a creator node), I expect the mesh to carry more of the feed, and the aggregator may then be off by default and stay for public open sources like archive.org. You can already switch the clearnet aggregator or specific sources off at any time.
 
----
-
-## Reasons to stop the slop with NoSlop
-
-- **Background Playback** — Keep listening to content seamlessly without keeping the app open. NoSlop fully supports background playback out of the box.
-- **No Advertisements** — Say goodbye to annoying banners and video interruptions. Your messaging and content experience on NoSlop is 100% ad-free, always.
-- **Complete Feed Control** — No obscure algorithms. You curate your content, you organize your sources, you decide what you see. Total chronological freedom.
-- **P2P Mesh Engagement** — Connect locally and globally with peers. Bypass central platforms and establish direct, censorship-resistant connections.
-- **Secure Direct Messaging** — End-to-end encrypted communications over our peer-to-peer mesh. Your conversations are mathematically secure and truly private.
+> 📖 **Deep Technical Details:** All cryptographic derivations, transport architectures, and protocol specifications live in [docs/TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md) and [docs/WIRE_PROTOCOL_REFERENCE.md](docs/WIRE_PROTOCOL_REFERENCE.md).
 
 ---
 
-## Features
+<!-- screenshots:start -->
+## 📸 Screenshots
 
-### In-App OTA Updates
-NoSlop bypasses centralized app stores entirely. It includes a robust over-the-air (OTA) auto-update system that:
-- Automatically detects new releases from GitHub.
-- Prominently alerts you via a dedicated banner in the Settings tab, persisting until updated.
-- Handles Android 8.0+ `REQUEST_INSTALL_PACKAGES` permissions natively, with fallback options to "Just Download APK" if system permission dialogs fail.
-- Downloads the APK over the app's own OkHttp client with live progress toasts, bypassing the unreliable Android `DownloadManager` and DoH CDN redirect issues. Over Tor when Tor routing is on.
-- Verifies the download against the SHA-256 checksum published with the release before handing it to the installer, and refuses to install on a mismatch, on a truncated file, or when the server returns HTML instead of an APK.
-
-### Immersive Snapping Feed
-
-A vertical feed purpose-built for signal-to-noise ratio.
-
-- **Blurred media fill** — images display uncropped with a blurred background fill. No black bars, no letterboxing.
-- **Segmented article reader** — long articles are automatically split into paged segments. Side-swipe to read like a book.
-- **Media playback** — seamless native audio and video streaming (HLS/m3u8, MP4, MP3, Archive.org, Invidious direct fallback, etc.) from clearnet sources with dynamic ahead-of-time preloading for instant playback without signing in or being tracked.
-- **Immersive landscape mode** — rotate your device horizontally to automatically hide the UI, allowing edge-to-edge viewing for video and image content.
-- **3-Tier Priority Curation** — choose from 14+ categories (Technology, Science, Privacy & Security, Gaming, Art, Music, and more) and specify your favorite creators during onboarding. NoSlop pre-loads curated RSS/Atom feeds and strictly prioritizes your feed chronologically in three tiers: `Creators > Chosen Categories > Trending Fallback`, guaranteeing a perfectly tailored experience from the first swipe.
-- **3-Tier Categorized Reaction System** — express nuanced feedback across 20 distinct reaction icons cleanly organized into **Positive** (❤️ 👍 😂 🔥 😮 🎉 💡 👏 💎), **Neutral / Expressive** (😢 😡 😱 🤔 🤯 🧘), and **Negative** (👎 💩 🤮 🤡 🚫). Neutral/expressive reactions (e.g. `sad`, `angry`, `thinking`) provide nuanced emotion without counting as downvotes or penalizing content.
-- **Channel / Creator Banning via 🚫 Reaction** — tap the `noslop` 🚫 reaction on any slide to instantly blacklist the creator/channel. Banned channels are immediately purged from the active feed and permanently excluded from future feed aggregation and search results. Manage banned creators anytime via chip lists in Content Preferences or the interactive Channel Preference Modal.
-- **Channel Creation Cut-Off Date Filter** — set a Year / Month cut-off date (e.g., Exclude channels created after January 2022) in Settings to drop modern automated content farms. Explicit channel and creator searches remain exempt so you can still discover new creators manually.
-- **Save For Later & Saved Filter** — bookmark feed slides with a single tap of the Save icon on feed cards. Access all bookmarked content reliably via the dedicated **Saved** feed filter.
-- **Interactive Channel Preference Modal** — tap any creator/channel name on feed cards to inspect their status, 1-tap add/remove creator preferences, or ban/unban the channel.
-- **Dynamic Search Cloud & Soft Keyboard Support** — real-time search suggestion cloud appears dynamically as you type ( querying local sources + live YouTube channel search API). Modal adjusts with soft keyboard IME padding to remain scrollable.
-
-### Serverless Social Mesh
-
-Direct peer-to-peer communication over the HUBs / HAI-Net gossip network. No central server is ever involved.
-
-- **Home HUBs** — Your dedicated local home lab serves as the ultimate backup of your mesh Identity, all your data, and your media. It ensures your presence is maintained even when your mobile device is offline. Deploy a new Home Hub directly from the NoSlop app's HUBs tab over SSH, or seamlessly auto-discover and cryptographically link to an existing one on your local network. **Deploying via the NoSlop app is currently the recommended way to set up a single-device HAI-Net system** *(multi-device deployment support is coming later)*. Once linked, the Hub serves as your master SQLite database, bi-directionally syncing historical DMs, mesh broadcasts, and contacts to your device. **If your hardware permits, the Hub also provides a completely private LLM assistant (Admin AI) equipped with an almost working project and LLM management harness!** You can converse with this AI securely from NoSlop using standard End-to-End Encrypted DMs. NoSlop safely detects deployment collisions and provides options to sign in, reset identity, or wipe.
-- **Discoverable Mode & Creator Nodes** — Toggle Discoverable Mode in Settings to broadcast your ephemeral identity (burnable onion address) across the mesh up to 6 hops away, allowing anyone to find you without a QR code. Enable Creator Node to automatically accept incoming connections, permanently lock your media from local cache purging, and optionally broadcast your donation link.
-- **Cryptographically signed posts** — every mesh broadcast is signed with your Ed25519 key, and receivers reject anything whose signature doesn't reconstruct. This covers posts, edits, deletions, comments, reactions, votes, follows, handshakes, presence announcements, identity updates and the whole group-chat family. The two ephemeral signals, `TYPING` and `READ_RECEIPT`, are deliberately unsigned — they carry no durable state — so treat a typing indicator as a hint, not as proof of who is at the other end.
-- **End-to-end encrypted DMs** — direct messages use X25519 key agreement, derived via SHA3-256 into a ChaCha20-Poly1305 key (see [TECHNICAL_REFERENCE.md §3.5](docs/TECHNICAL_REFERENCE.md#35-direct-message-encryption) for the exact derivation). Only you and your contact can read them. Note that this is a static key agreement with no ratchet, so there is no forward secrecy — see [TECHNICAL_REFERENCE.md §3.5.1](docs/TECHNICAL_REFERENCE.md#351-group-message-fan-out).
-- **Group chats** — end-to-end encrypted group threads over the same mesh. There is no shared group key: each message is encrypted once per member with that member's X25519 key and fanned out, so adding or removing someone needs no key rotation. Group membership changes are signed and authorised on receipt — only the admin can rename a group or change its picture, members can invite only if the group allows it, and a member can only remove themselves. Removals propagate as real deltas, so a removed member disappears from every peer's copy of the group.
-- **Cryptographic QR authentication** — scan a contact's QR code to exchange public keys and onion addresses, or scan your Hub's Web UI QR code to instantly verify ownership and sign in securely via an Ed25519 challenge-response.
-- **Gossip propagation with firewall** — packets carry a hop counter (TTL = 6), duplicates are dropped by packet ID via an LRU cache, and packets from peers you have not trusted are dropped outright. A per-sender rate limit of 20 packets per 10-second window covers the flood-prone types: posts, comments, reactions and votes. Media, sync, DM and handshake traffic is deliberately exempt so that a large media transfer or a reconnect burst is not mistaken for an attack — which does mean the rate limiter is not, on its own, a defence against a trusted peer that turns hostile.
-- **Granular mesh filters** — control exactly which content types are pushed to and pulled from the mesh. Toggle incoming and outgoing traffic independently for reactions, comments, text posts, clearnet shares, images, and videos. Filters are network-only — your local data is always preserved, and interactions on content you already track are never blocked.
-
-### Clearnet-to-Mesh Broadcasts
-
-NoSlop is the bridge between the open web and your private mesh. Consuming content from your aggregated clearnet feed isn't a passive act — it's a gateway into community.
-
-When you **like**, **share**, or **comment** on any clearnet item in your feed, NoSlop transforms that interaction into a **mesh broadcast**. The original URL and title are signed with your Ed25519 key and gossiped to your peers as a `POST` packet with embedded `clearnet_url` and `clearnet_title` fields. From that moment, the content lives in two worlds simultaneously: on the clearnet where it originated, and on the mesh where it travels under your identity.
-
-All subsequent interactions — reactions, comments, replies — happen entirely on the mesh between you and your connections. No clearnet platform sees the engagement. No algorithm counts the signal. The conversation belongs to your network.
-
-This is how NoSlop unites entertainment, community, and communication in one place:
-
-- **Entertainment** — your curated clearnet feed surfaces the best of the open web, tracker-free.
-- **Community** — a single tap broadcasts that content into your mesh, making it a shared reference point for your circle.
-- **Communication** — every reply, comment, and reaction threads through the gossip protocol, end-to-end encrypted where needed, and fully offline-capable.
-
-> 🌉 **The Bridge in Action:** The clearnet interaction-to-broadcast pipeline is fully live. Liking, sharing, or commenting on a clearnet item creates a deterministic SHA3-256-derived mesh anchor post for that URL. `REACTION` packets are signed, gossiped, and toggleable. Peers see rich clearnet preview cards seamlessly mixed into their feed alongside native mesh posts, complete with live reaction counts and a "View on Clearnet" button.
+<table>
+<tr><td align="center"><img src="docs/screenshots/v0.6.3-alpha/01_Welcome.png" width="190" alt="Welcome"><br><sub>Welcome</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/03_Identity.png" width="190" alt="Identity"><br><sub>Identity</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/04_Onboarding_ContentMix.png" width="190" alt="Content mix"><br><sub>Content mix</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/05_Feed.png" width="190" alt="Feed"><br><sub>Feed</sub></td></tr>
+<tr><td align="center"><img src="docs/screenshots/v0.6.3-alpha/06_SearchFilter.png" width="190" alt="Search filters"><br><sub>Search filters</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/07_DirectMessaging.png" width="190" alt="Direct messages"><br><sub>Direct messages</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/08_Settings_Content.png" width="190" alt="Content settings"><br><sub>Content settings</sub></td><td align="center"><img src="docs/screenshots/v0.6.3-alpha/08_Settings_Network.png" width="190" alt="Network settings"><br><sub>Network settings</sub></td></tr>
+</table>
+<!-- screenshots:end -->
 
 ---
 
-### Sovereign Identity
+## ⚡ Why Stop the Slop?
 
-Your identity is generated locally and never leaves your device unless you export it yourself.
-
-- **Ed25519 + X25519 keypair** — one key for signing, one for encryption. Generated on-device using Lazysodium (libsodium) with a Bouncy Castle fallback for maximum compatibility across all Android versions (API 24+).
-- **Tor v3 onion address** — your identity includes a native `.onion` address derived from your Ed25519 key, making you directly reachable over Tor without a relay.
-- **Word Cloud** — your identity is backed up by a 12-word mnemonic drawn from a 2053-word list, seeded via PBKDF2-HMAC-SHA512. It is BIP-39-*shaped* but not BIP-39-compatible: the wordlist differs from the standard one and there is no checksum word, so it will not restore in a BIP-39 wallet and a typo produces a wrong key rather than an error. Tap to copy, write it down, and store it somewhere you trust.
-- **Tripcode** — a 6-character Base32 shortcode derived from SHA3-256 of your public key. A human-readable fingerprint that others can verify at a glance.
-- **Encrypted key storage** — private keys live in `EncryptedSharedPreferences`, wrapped by an AES-256-GCM master key held in the Android Keystore (hardware-backed where the device supports it). Android's Keystore cannot perform Ed25519 or X25519 operations, so NoSlop does unwrap the raw key material in memory to sign and to decrypt. If the Keystore is unavailable, the app falls back to a locally-derived AES-GCM store and warns you in Settings that it is running degraded.
-- **AES-encrypted backup** — export your database, media and settings into an AES-256-GCM archive keyed from your Word Cloud mnemonic. Note that the identity keystore file inside the archive is sealed by a device-bound key, so a backup restores fully on the *same* device; on a new device your data comes back but the identity must be re-derived from the mnemonic.
-
-### Tor-Routed Networking
-
-**By default**, all outbound traffic — feed fetches, mesh messages, media requests — is routed through an embedded Tor SOCKS5 proxy running locally on port 9050. Clearnet media can optionally be toggled to bypass Tor for speed in Settings; mesh traffic remains strictly Tor-routed regardless.
-
-- Tor circuits are built before any data is sent. The app surfaces a clear status indicator so you always know if Tor is connected.
-- Your real IP address is never exposed to feed servers, peers, or anyone on the network.
-- Hidden service registration gives your node a stable `.onion` address for inbound peer connections.
-- **Tor-friendly API Proxies** — Search and metadata APIs (YouTube, Reddit, Jamendo) can be routed through an open-source Cloudflare Worker proxy (`yt-proxy.megadreamland.workers.dev`), which sidesteps the IP blocks these platforms apply to Tor exit nodes. Be clear-eyed about what this is: one operator-run endpoint that sees the *content* of proxied queries, though never your IP, since the request still leaves your device over Tor. It is also a single point of failure, and one shared egress is increasingly more flagged than a fresh Tor exit — so NoSlop cools the proxy off and retries direct over Tor whenever it starts serving refusals. Media stream bytes never go through it, and neither does stream resolution: a
-googlevideo URL is IP-locked to whoever requested it, so resolving through the
-proxy produced URLs that could not be fetched over Tor. Search and metadata
-only.
+* 🕸️ **Peer-to-Peer Over Tor** — Chat and share directly between phones across Tor hidden services, with multi-hop gossip relay. No accounts, and no server holds your identity, your data or your choices.
+* 📬 **Private Chat & Group Chat** — E2EE Direct Messages (v2 directional X25519 + ChaCha20-Poly1305 AEAD with AAD metadata binding and delivery ACKs) and pairwise encrypted group chats.
+* 👥 **Friends-Only Sharing & Public Broadcasts** — Share with the people you know, or publish public broadcasts to the mesh from a separate, burnable creator identity.
+* 🧅 **Tor-Routed Anonymity** — Default network traffic routes through an embedded Tor daemon with per-stream circuit isolation. Article WebViews and external browser links are gated with explicit Tor leak warnings.
+* 📰 **A Built-in Clearnet Aggregator** — Read the open web inside NoSlop with no trackers and no algorithm. You choose your mix quotas, sources and categories (with an optional Random Discover mode), requests go over Tor by default like the mesh, and you can switch it off. Liking, commenting or sharing clearnet content brings that conversation onto the mesh.
+* 🎧 **Background Playback Out-of-the-Box** — Stream videos and audio seamlessly while browsing other tabs or with your screen locked. A video that stalls recovers in place, at the same position, whether you're watching or away.
+* 🚫 **100% Ad & Tracker-Free** — Pure tracker-free client (using offline ZXing barcode scanning, no Google telemetry SDKs). Zero banners or sponsored interruptions.
+* 🧘 **Mindful Exit & Break Reminders** — Gentle, scheduled prompts to step away from your device under complete user control with zero engagement-trap dark patterns.
+* 🌍 **Global Multi-Language Accessibility** — 21+ languages natively supported out-of-the-box with zero-code dynamic translation discovery (1,050+ UI strings, each translated into every language; a test enforces that every string has an English entry, and untranslated strings fall back to English).
 
 ---
 
-## Tech Stack
+## ✨ Core Features
 
-| Layer | Technology |
+### 🕸️ Decentralized Social Mesh (HAI-Net)
+
+**This is the heart of NoSlop.** Direct peer-to-peer communication over the HAI-Net gossip network. Tor relays carry the traffic, and no server holds your identity, your data or your choices (fresh nodes bootstrap discoverability with an optional untrusted Official Creator Node):
+
+* 📬 **End-to-End Encrypted DMs** — Secure messaging via directional X25519 key agreement and ChaCha20-Poly1305 AEAD (v2) with AAD binding and delivery acknowledgments.
+* 👥 **Decentralized Group Chats** — End-to-end encrypted multi-member group conversations with pairwise X25519 fan-out, persistent store-and-forward outbox, audience controls (`🌐 All Members` vs `👥 Friends Only`), non-admin invites, and admin moderation.
+* 🤝 **Friends-Only Sharing** — Post to the people you've connected with. Friends-only posts stay with your personal identity, while public broadcasts go out under a separate creator identity.
+* 🎬 **Creator Studio & Severable ID** — Dedicated Creator Mode equipped with an ephemeral/burnable secondary identity (`.onion`). Creators can share their **Creator ID 🪪**, receive followers, and publish public broadcasts under a separate key and onion address; friends-only posts stay with the personal identity. The creator identity shows your profile unless you set a different name, bio or picture on the Studio page. Back it up to a passphrase-protected file, and import or restore it on another node with its followers, posts and media. Creator contacts are never sent the personal key or onion address. Reactions and votes on a creator post are made by the creator identity, and "Share Permanent Identity" in a temporary chat asks from your personal identity. A linked Hub relays on its own terms.
+* 🏠 **Home HUBs & Admin AI (in development)** — The app can link or auto-deploy an always-on home server (HAI-Net) over SSH as a master database and private LLM assistant. In creator mode the Hub takes over the creator identity: it accepts followers, serves your public posts and media and announces you while your phone is off. Every Hub request is signed by your key and every packet the Hub handles is signature-checked. Still being tested; treat it as experimental. It is built in only with `NOSLOP_ENABLE_HUB=true` (see [docs/BUILD.md](docs/BUILD.md)).
+* 🌉 **Clearnet-to-Mesh Bridge** — Liking, commenting, or sharing clearnet content instantly transforms it into a signed, deterministic SHA3-256 mesh anchor post. This is how conversation about clearnet content moves onto the mesh.
+* 🛡️ **Gossip Firewall & Mesh Filters** — 6-hop flood routing with LRU deduplication, packet verification, and granular toggles for incoming and outgoing media types.
+* 🙈 **Messages Kept Off Screenshots** — While your messages are open they can't be captured in screenshots or screen recordings, and the recent-apps preview stays blank. A switch in Settings turns this off.
+* ✍️ **Every Packet Signed** — Each packet carries an Ed25519 envelope signature by its sender, so nobody can pose as one of your contacts. Unsigned, forged, replayed or badly out-of-date packets are dropped, so device clocks must be within an hour. Versions before v0.7.0-alpha can't connect to this one: both sides must update.
+
+---
+
+### 🔑 Sovereign Cryptographic Identity
+
+* 🔐 **Ed25519 + X25519 Keys** — Generated locally using Bouncy Castle pure lightweight cryptographic engine.
+* 🧅 **Native Tor v3 Onion Address** — Your node address is derived directly from your public key for direct peer reachability.
+* 🪪 **Dual-Identity Separation** — Primary identity for trusted personal contacts; severable burnable identity for public creator broadcasts and for following discovered creators. One router picks the identity for every packet.
+* ☁️ **Word Cloud Backup** — 12-word recovery mnemonic, and a backup encrypted with AES-256-GCM in authenticated chunks, under its own key derived from the Word Cloud. It's encrypted as it's written and decrypted as it's read, so no unencrypted copy ever touches the disk, and a damaged or altered file is refused before anything changes. Older backups still restore.
+* 🪪 **Verified in Person** — 8-character tags (Argon2id) after every name, and a check code on every ID card. Scan a friend's QR code with your camera, they approve after comparing name and check code, and you both show as verified in person. Codes from pictures or pasted IDs come with a warning, and so do new contacts whose name you already know. If a contact's encryption key changes, it's applied and the chat says so.
+
+---
+
+### 🧅 Tor-Routed Networking
+
+* 🛡️ **Default Tor Routing** — Outbound feed fetches, media streams, API requests, and mesh packets route through an embedded local Tor daemon.
+* 🔄 **SOCKS5 Stream Isolation** — Per-stream Tor isolation (`IsolateSOCKSAuth`) assigns separate circuits to distinct media streams. That keeps each stream on the same exit and reduces Google IP-lock stalls.
+* 🔁 **Graceful Exit Hopping** — Nonce-bumping hops Tor exits upon provider blocks without process-wide circuit disruption.
+* 📲 **Peerless OTA Updates** — Background update checking over Tor. The GitHub build verifies the SHA-256 checksum and signing certificate, then saves the update to your Download folder for you to install. The Play build is updated by Google Play instead.
+
+---
+
+### 📱 The Feed and the Clearnet Aggregator
+
+A vertically snapping feed purpose-built for clean signal-to-noise ratio. Its clearnet content comes from the built-in aggregator:
+
+* 🎬 **Universal Media Playback** — Native audio & video streaming (HLS, MP4, WebM, MP3, Archive.org, and direct streams) with Tor preloading that warms up to three slides ahead, so the next video is usually already playing when you swipe. The last two videos you swiped away from stay paused where you left them, so swiping back carries on.
+* 🔗 **Share Anywhere** — Send a web slide's original link to any app, with a short note about NoSlop, or share it to the mesh.
+* 🖥️ **Immersive Landscape Mode** — Rotate your device horizontally to automatically hide navigation and overlays for edge-to-edge viewing.
+* 📖 **Segmented Article Reader** — Multi-page horizontal book-style reader with asynchronous OpenGraph lead image resolution and full Markdown support.
+* 🎛️ **Non-Algorithmic Interleaved Curation** — Balanced mix quotas interleaving favorite creators, selected topics, and discovery items without opaque recommendation algorithms.
+* 🏷️ **3-Tier Nuanced Reactions** — 20 expressive reactions categorized into **Positive** (❤️ 👍 😂 🔥 😮 🎉 💡 👏 💎), **Expressive** (😢 😡 😱 🤔 🤯 🧘), and **Negative** (👎 💩 🤮 🤡 🚫).
+* 🚫 **1-Tap Channel Banning** — React with 🚫 to immediately blacklist content creators and purge their slides from your feed.
+* 📅 **Content Farm Cut-Off Filter** — Exclude automated channels created after a set date (e.g. drop post-2022 AI content farms).
+* 🔖 **Saved & History Feeds** — Bookmark items with 1 tap; browse your full chronological history with instant full-text search.
+* 🔎 **Search That Keeps Going** — Results depend only on your search terms and filters. They're listed newest first and keep loading as you swipe. Blocked creators, banned channels and nodes, and anything you voted down stay hidden.
+* 🧘 **Mindful Exit & Break Reminders** — User-controlled wellbeing prompts injected at customizable intervals (time spent or slide count) with 1-tap exit and continue controls.
+
+---
+
+## 🌍 Community Localization (21+ Languages Supported)
+
+NoSlop is designed to be accessible to anyone, anywhere in the world. As of **v0.7.9-alpha**, the app includes **21 native language translations** of the UI, modals and system messages, and every string is translated into each of them. A string added later shows in English until it is translated:
+
+| Language | Code | Native Name | Language | Code | Native Name |
+|---|---|---|---|---|---|
+| English | `en` | English | العربية | `ar` | Arabic |
+| Magyar | `hu` | Hungarian | Nederlands | `nl` | Dutch |
+| Español | `es` | Spanish | Polski | `pl` | Polish |
+| Deutsch | `de` | German | Türkçe | `tr` | Turkish |
+| Italiano | `it` | Italian | Українська | `uk` | Ukrainian |
+| Português | `pt` | Portuguese | Čeština | `cs` | Czech |
+| Français | `fr` | French | Svenska | `sv` | Swedish |
+| Русский | `ru` | Russian | Română | `ro` | Romanian |
+| 中文 | `zh` | Chinese (Simplified) | Tiếng Việt | `vi` | Vietnamese |
+| 日本語 | `ja` | Japanese | हिन्दी | `hi` | Hindi |
+| 한국어 | `ko` | Korean | | | |
+
+### 🗣️ Help Review & Submit Translations!
+Are you a native speaker of one of the languages above? **We warmly invite you to review existing strings, report typos, or improve natural phrasing!**
+
+NoSlop features **Zero-Code Dynamic Language Discovery**:
+- Anyone can contribute a translation without knowing Kotlin or writing code.
+- Simply inspect or duplicate `app/src/main/assets/languages/content_en.json` and translate the text on the right side of each key.
+- Dropping a new `content_<code >.json` file into the assets folder immediately registers it in the app's language selector at runtime!
+- Read our step-by-step [docs/TRANSLATION_GUIDE.md](docs/TRANSLATION_GUIDE.md) to get started or submit a Pull Request.
+
+---
+
+## 🛠️ Tech Stack
+
+| Layer | Technologies |
 |---|---|
-| UI | Jetpack Compose (Material Design 3) |
-| Media | Media3 / ExoPlayer, WebView, Coil |
-| Content | OkHttp, Gson, custom RSS/Atom parser |
-| Networking | Embedded Tor SOCKS5 daemon (onion-routed), OkHttp |
-| Signing | Ed25519 (Bouncy Castle lightweight API / Lazysodium key generation) |
-| Key exchange | X25519 |
-| Encryption | ChaCha20-Poly1305 (DMs), AES-256-GCM (backup, CBC read-only for legacy archives) |
-| Storage | Room (SQLite) + EncryptedSharedPreferences |
-| Background sync | WorkManager (Android) |
-| Camera | CameraX |
+| **UI** | Jetpack Compose (Material Design 3), Compose Animation, Markdown Spans |
+| **Media** | Media3 / ExoPlayer, Coil, Android System WebView (fallback) |
+| **Networking** | Embedded Tor daemon (`tor-android`), OkHttp, SOCKS5 Stream Isolation |
+| **Cryptography** | Ed25519 (Bouncy Castle), X25519, ChaCha20-Poly1305, SHA3-256, AES-256-GCM |
+| **Persistence** | Room on SQLCipher (`mesh.db` encrypted with AES-256-CBC + HMAC-SHA512 under a Keystore-wrapped random key; unencrypted fallback if Keystore/library unavailable), per-file AES-256-CTR media encryption (`MediaCrypto` / `MediaVault`), EncryptedSharedPreferences (Android Keystore). Fallback for prefs: AES-GCM under a separate Keystore key, or, with no working Keystore, under a device-derived key that only obscures; the app warns |
+| **Hardware** | CameraX (QR scanning & media capture), ZXing (tracker-free) |
+| **Background** | Android WorkManager & Foreground Services |
 
 ---
 
-## Getting Started
+## 🤖 How NoSlop Is Built
 
-1. **Build from source** — follow [docs/BUILD.md](docs/BUILD.md). The canonical codebase is `app/`; `settings.gradle.kts` includes `:app` only.
-2. **Run the onboarding flow** — 9 steps: set your language, generate your Word Cloud, pick your interests and creators, choose content sources, set your content mix ratios, and optionally deploy a HAI-Net Hub.
-3. **Browse** — your feed populates immediately from the curated sources matching your interests. No account, no wait.
+NoSlop is written with heavy help from several leading large language models (LLMs). I can't afford to hire developers, and in my experience these models write better code than many I could hire if I could, so I use them. For now I direct the work and test every release myself, on real devices. I've made it all open source in the hope that qualified developers will read it, check it and improve it.
+
+Releases are tested to the best of my ability, which is why they are marked **alpha**, and NoSlop stays alpha until it gets enough contributions from qualified developers. If you are one, start with [CONTRIBUTING.md](CONTRIBUTING.md). Review of the cryptography, the protocol and the Android code is the most valuable help there is.
 
 ---
 
-## Your Responsibilities
+## ⚠️ Alpha Status & Known Limitations
 
-- **Open Source & Your Responsibility** — NoSlop is well-built open-source software with all functionalities in open code. Therefore, all responsibilities for its use fall entirely on you, the user.
-- **No Server & No Automatic Backups** — Because there is no central server, there is NO cloud data backup. You must back up your identity and data yourself using the built-in export function.
-- **Content Filtering** — While we do compile with some negative keywords to avoid certain content (see the repo), you should also set up your own negative keywords to avoid unwanted content in your feed.
-- **Bring Your Own Network** — NoSlop is much better with friends, HOWEVER, it holds no user directory whatsoever. You must manually add peers to build your mesh. It is entirely up to you.
-- **Installing the APK** — Android will likely show security warnings about installing apps from unknown sources since this is downloaded directly and not from the Play Store. You will likely need to search your phone's settings for `unknown` to find the 'Install unknown apps' section and allow installing from unknown sources to be able to install this app.
+NoSlop is early software. Please read this before you rely on it:
+
+* **Alpha, Android first.** Expect rough edges. Releases are tested to the best of my ability, on many devices, but they stay marked alpha until qualified developers have contributed enough to the project. An iOS and desktop port is in progress under `mvp/`.
+* **Two builds: a sideloaded APK and a Play test build.** The main build is the APK on the [GitHub releases page](https://github.com/gaborkukucska/NoSlop/releases): verify its SHA-256 checksum, then install it. A Google Play build (a separate app, `com.noslop.me.app`, with its own data) is in testing by invitation only; there is no public Play listing yet. Since v0.8.1-alpha the two builds can be installed on one phone at the same time; before that, with both installed, one of them could send messages but not receive them. Android may warn about an app from outside the Play Store, and Google Play Protect has blocked earlier NoSlop builds as harmful (history in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)). Since v0.7.4-alpha the GitHub build no longer asks for the install-packages permission or installs updates itself, which Play Protect had flagged. If a block still shows on your device, please open an issue with your phone model, Android version and NoSlop version. Google is also introducing developer verification for apps installed outside Play (in force since 30 September 2026 in Brazil, Indonesia, Singapore and Thailand, and planned worldwide for 2027); the extra steps it may need are in the Tester Guide. Install steps: [docs/TESTER_GUIDE.md](docs/TESTER_GUIDE.md).
+* **The clearnet aggregator depends on outside sites.** It reads public feeds and APIs, including YouTube's unofficial interface, which can change or block it without notice. Some of these uses go against the source's own terms: YouTube (an unofficial interface, and playback without YouTube's player), Reddit (no registered app) and Vimeo (streams read from its player). I've chosen to keep them for now. [docs/SOURCES.md](docs/SOURCES.md) records each source's terms and status. More sources are welcome from the community (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+* **Both sides must update.** Versions before v0.7.0-alpha can't talk to current ones, and device clocks must agree to within an hour.
+* **DMs have no forward secrecy yet.** They use static X25519 keys. A Double Ratchet is planned, not started.
+* **Device encryption relies on the Android Keystore.** `mesh.db` (SQLCipher) and stored mesh media (`MediaCrypto`, AES-256-CTR) are encrypted under Keystore-wrapped keys. On devices where the Keystore is unavailable, the database and media fall back to unencrypted storage (shown in Settings); log files remain plain.
+* **One server I run is involved, if you use it.** Settings › Report an Issue goes through a relay at noslop.me and becomes a public GitHub issue. The app uses no API proxy unless you set one up in Settings; [`proxy/`](proxy/) has a Cloudflare Worker you can run for that. See the [FAQ](docs/FAQ.md).
+* **Updates are checked, not authenticated.** The app verifies the APK's checksum and signing certificate, with no extra signature and no certificate pinning on the check.
+* **Never reviewed by a professional.** NoSlop uses standard cryptographic primitives, but the protocol built from them is its own, and no human professional has ever reviewed it. Read the [FAQ](docs/FAQ.md) before you trust it with anything sensitive.
+* **Back up your Word Cloud.** No server holds a copy of your identity, so there is no recovery.
+* **Only connect with people you know.** NoSlop has no central moderation. Anyone can run a discoverable creator node and publish anything, so treat creators you find as strangers: the app follows them with your secondary, burnable identity, not your permanent one. Keep your permanent identity for people you know. If a child uses NoSlop, a trusted adult should set it up and make sure they only connect with people they know.
+
+The full list of open work is in [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md). To report a security problem, see [SECURITY.md](SECURITY.md).
+
+---
+
+## 🚀 Getting Started
+
+1. **Install the APK, or build from source** — Testers: download the APK and its `.sha256` file from the [releases page](https://github.com/gaborkukucska/NoSlop/releases), or ask for an invitation to the Play test build, and follow [docs/TESTER_GUIDE.md](docs/TESTER_GUIDE.md). Developers: follow the step-by-step compilation guide in [docs/BUILD.md](docs/BUILD.md).
+2. **Complete Onboarding** — Set your language, record your 12-word Word Cloud mnemonic, then choose the topics and creators for the built-in clearnet aggregator and tune your content mix.
+3. **Connect with People You Know** — Scan or share a Contact Card QR code in person to start chatting and sharing with friends and family. Follow creators by their Creator ID as they join the mesh.
+
+---
+
+## 📚 Documentation Index
+
+* 🏗️ **[docs/BUILD.md](docs/BUILD.md)** — Compilation instructions, signing configuration, and releasing an update.
+* 📡 **[docs/WIRE_PROTOCOL_REFERENCE.md](docs/WIRE_PROTOCOL_REFERENCE.md)** — Complete 24-packet HAI-Net wire protocol catalog and payload schemas.
+* 🔬 **[docs/TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md)** — Deep technical specification (crypto derivations, Tor internals, SOCKS5 isolation, media pipelines).
+* 🌍 **[docs/TRANSLATION_GUIDE.md](docs/TRANSLATION_GUIDE.md)** — Guide for community localization and language JSON files.
+* 🛡️ **[docs/PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md)** — User privacy expectations, data sovereignty, and security posture.
+* 🔐 **[SECURITY.md](SECURITY.md)** — How to report a vulnerability privately, what is in scope, and the known limitations.
+* 📰 **[docs/SOURCES.md](docs/SOURCES.md)** — Every clearnet source, what its terms say, and whether the app follows them.
+* 🤝 **[CONTRIBUTING.md](CONTRIBUTING.md)** — Translations, bug reports and code changes: how to help and the project's rules.
+* ❓ **[docs/FAQ.md](docs/FAQ.md)** — Straight answers: how NoSlop compares to Briar and SimpleX, which servers are involved, safety, Tor speed, and how it is built.
+* 🧪 **[docs/TESTER_GUIDE.md](docs/TESTER_GUIDE.md)** — Install, first run, pairing two phones, and how to report a bug without leaking anything.
+* 🧭 **[docs/NoSlop-Discovery-Mirroring-Home-HUB-Enhancement-Plan.md](docs/NoSlop-Discovery-Mirroring-Home-HUB-Enhancement-Plan.md)** — Proposed creator discovery, community mirroring and Home HUB work (not implemented).
+* 📱 **[docs/migration/](docs/migration/README.md)** — The iOS and desktop port in `mvp/`.
+* 🏠 **[docs/archived/HUB_INTEGRATION_PLAN.md](docs/archived/HUB_INTEGRATION_PLAN.md)** — HAI-Net Home Hub integration blueprint and roadmap.
+* 📈 **[docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)** — Current status, all remaining work, recent changes and the findings matrix (single source of truth). Older entries are in `docs/archived/PROJECT_STATUS_HISTORY.md`.
+* 🗄️ **[docs/archived/](docs/archived/)** — Historical architectural proposals, milestone verification reports, and legacy roadmaps.
+* 🛠️ **[docs/SUPPORT.md](docs/SUPPORT.md)** — Backup/restore guides, troubleshooting, and extracting diagnostic logs.
+
+---
+
+## ⚖️ User Responsibilities
+
+* 📦 **Decentralized, No Central Servers** — No server holds your identity, your data or your feed choices, and there is no corporate account or cloud backup. Tor relays carry the traffic between peers, and the Official Creator Node is optional and untrusted. Always back up your 12-word Word Cloud.
+* 🤝 **Bring Your Own Network** — NoSlop does not maintain public user directories. Direct peer connections are formed deliberately by exchanging QR codes or onion addresses.
+* 📲 **Installing outside the Play Store** — The GitHub build is sideloaded, so you must allow installation of unknown apps on Android, and once Google's developer verification reaches your country you may need extra steps (see [docs/TESTER_GUIDE.md](docs/TESTER_GUIDE.md)). The Play test build installs the normal way.
 
 ---
 
 ## 💖 Support the Vision
 
-NoSlop is entirely free, open-source, and devoid of trackers and advertisements. If you find value in a private, serverless communication tool, please consider supporting the sole developer!
+NoSlop is 100% free, open-source, tracker-free, and advertisement-free. If you find value in sovereign communication with no central servers, consider supporting independent development:
 
-🪙 ☕ 🍱 [Toss me a coin, buy me a chai or even a meal](https://donate.stripe.com/dRmfZae1F0jNfPNfFC9fW00)
-
----
-
-## Documentation
-
-- 🏗️ **[BUILD.md](docs/BUILD.md)** — how to compile and install NoSlop.
-- 🌍 **[TRANSLATION_GUIDE.md](docs/TRANSLATION_GUIDE.md)** — how to translate the app to your language.
-- 📉 **[PROJECT_STATUS.md](docs/PROJECT_STATUS.md)** — latest technical milestones and known issues.
-- 📡 **[WIRE_PROTOCOL_REFERENCE.md](docs/WIRE_PROTOCOL_REFERENCE.md)** — the complete HAI-Net wire protocol reference (supersedes the old packet schema docs).
-- 🔬 **[TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md)** — deep technical reference: crypto derivations, gossip pipeline internals, media/Tor internals, build config.
-- 🏠 **[HUB_INTEGRATION_PLAN.md](docs/HUB_INTEGRATION_PLAN.md)** — phased plan for the upcoming Home HUB architecture.
-- 🔀 **[MIGRATION.md](docs/MIGRATION.md)** & **[KMP_PARITY_PLAN.md](docs/KMP_PARITY_PLAN.md)** — architecture shift and parity details for the Kotlin Multiplatform migration.
-- 🛡️ **[PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md)** — clear breakdown of data sovereignty and privacy expectations.
-- 🐞 **[DEBUG.md](docs/DEBUG.md)** — how to extract and read system logs.
-- 🛠️ **[SUPPORT.md](docs/SUPPORT.md)** — operations guide, backup/restore, and troubleshooting.
-- 🔭 **[GAP_ANALYSIS.md](docs/GAP_ANALYSIS.md)** — feature gaps vs. gChat/HAI-Net (presence, group chats, hash-based sync, etc.) and a backlog checklist.
+🪙 ☕ 🍱 **[Toss me a coin or buy me a meal](https://donate.stripe.com/dRmfZae1F0jNfPNfFC9fW00)**
 
 ---
 
-## About
+## 🌐 About
 
-NoSlop is part of the [HAI-Net Initiative](https://hai-net.com) — building tools where AI and open networks work for people, not corporations.
+NoSlop is part of the **[HAI-Net Initiative](https://hai-net.com)** — building open networks where tools serve people, not corporate algorithms.
 
-Licensed under **AGPL-3.0**. Fork it. Run it. Own it.
+Licensed under **[AGPL-3.0](LICENSE.md)**. Fork it. Run it. Own it.
 
 <p align="center">
   ✨ <em><a href="https://gaborkukucska.com">Dreamed up by Gabby</a></em>

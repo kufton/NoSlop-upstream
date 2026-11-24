@@ -2,9 +2,7 @@
 package com.noslop.app.feeds.api
 
 import com.google.gson.Gson
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.noslop.app.data.FeedItem
 import com.noslop.app.debug.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -19,12 +17,13 @@ import okhttp3.Request
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Decentralized video stream resolver querying Invidious .onion hidden services
- * and Piped API instances in parallel over Tor.
+ * Last-resort video stream resolver: Invidious and Piped instances, tried in parallel on a direct
+ * connection when YouTube's own clients could not play a video. It no longer searches: public
+ * instances stopped answering searches, and YouTubeInternalClient covers them.
  */
 object InvidiousApiClient {
     private const val TAG = "INVIDIOUS_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
 
     private const val BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -37,39 +36,36 @@ object InvidiousApiClient {
             .build()
     }
 
-    private val probeClientTor: okhttp3.OkHttpClient
-        get() = com.noslop.app.net.HttpClientProvider.torClient
+    private val probeClientTor: okhttp3.OkHttpClient by lazy {
+        com.noslop.app.net.HttpClientProvider.torClient.newBuilder()
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
 
     private val probeClient: okhttp3.OkHttpClient
         get() = if (com.noslop.app.net.HttpClientProvider.useTorForClearnet) probeClientTor else probeClientDirect
 
-    // Hardcoded Invidious instances (including .onion services)
+    // Hardcoded Invidious instances (including .onion services and active public servers)
     private val INVIDIOUS_INSTANCES = listOf(
-        "http://inv.nadekonw7plitnjuawu6ytjsl7jlglk2t6pyq6eftptmiv3dvqndwvyd.onion",
-        "http://nerdvpneaggggfdiurknszkbmhvjndks5z5k3g5yp4nhphflh3n3boad.onion",
         "https://yewtu.be",
         "https://invidious.flokinet.to",
-        "https://invidious.nerdvpn.de",
+        "https://invidious.privacydev.net",
+        "https://iv.datura.network",
         "https://invidious.projectsegfau.lt",
-        "https://invidious.perennialte.ch"
+        "https://invidious.einfachzocken.eu",
+        "http://inv.nadekonw7plitnjuawu6ytjsl7jlglk2t6pyq6eftptmiv3dvqndwvyd.onion",
+        "http://nerdvpneaggggfdiurknszkbmhvjndks5z5k3g5yp4nhphflh3n3boad.onion"
     )
 
     // Robust Piped API instances that deliver clean MP4 streams over Tor
     private val PIPED_INSTANCES = listOf(
-        "https://pipedapi.kavin.rocks",
-        "https://api.piped.privacydev.net",
-        "https://pipedapi.leptons.xyz",
         "https://pipedapi.adminforge.de",
-        "https://piped-api.garudalinux.org"
+        "https://piped-api.privacy.com.de",
+        "https://api.piped.privacydev.net",
+        "https://pipedapi.drgns.space"
     )
-
-    private val gossipedInstances = ConcurrentHashMap.newKeySet<String>()
-
-    fun addGossipedInstance(url: String) {
-        if (gossipedInstances.add(url)) {
-            Logger.info(TAG, "Added new gossiped instance: $url")
-        }
-    }
 
     private val instanceFailureTime = ConcurrentHashMap<String, Long>()
     private const val INSTANCE_COOLDOWN_MS = 5 * 60_000L
@@ -85,24 +81,6 @@ object InvidiousApiClient {
 
     private fun markInstanceOk(instance: String) {
         instanceFailureTime.remove(instance)
-    }
-
-    fun getPrimaryInstance(): String {
-        val all = (INVIDIOUS_INSTANCES + gossipedInstances).distinct()
-        val isTor = com.noslop.app.net.HttpClientProvider.useTorForClearnet
-        val usable = if (isTor) {
-            all.filter { it.contains(".onion") } + all.filter { !it.contains(".onion") }
-        } else {
-            all.filter { !it.contains(".onion") }
-        }
-        return usable.firstOrNull { !isInstanceCoolingDown(it) } ?: usable.first()
-    }
-
-    fun preWarmInstances() {
-        CoroutineScope(Dispatchers.IO).launch {
-            // Proactively warm up healthy instances in background
-            healthyInvidiousInstances()
-        }
     }
 
     private const val RACE_WIDTH = 8
@@ -213,7 +191,7 @@ object InvidiousApiClient {
     }
 
     private suspend fun healthyInvidiousInstances(): List<String> = withContext(Dispatchers.IO) {
-        val all = (INVIDIOUS_INSTANCES + gossipedInstances).distinct()
+        val all = INVIDIOUS_INSTANCES.distinct()
         val isTor = com.noslop.app.net.HttpClientProvider.useTorForClearnet
         val usable = if (isTor) {
             all.filter { it.contains(".onion") } + all.filter { !it.contains(".onion") }
@@ -240,23 +218,23 @@ object InvidiousApiClient {
      * Races Piped API and Invidious .onion endpoints in parallel over Tor.
      */
     suspend fun resolveStreamUrl(videoId: String, quality: String = "high"): String? {
-        // 1. Race Piped API instances over Tor (Piped returns unthrottled, unencrypted direct MP4 streams)
+        // 1. Race Piped API instances over Tor (6s budget)
         val pipedHealthy = healthyPipedInstances()
         val pipedResult = raceInstances(
-            label = "resolvePiped($videoId)",
+            label = "resolvePiped(${Logger.redact(videoId)})",
             instances = pipedHealthy,
-            deadlineMs = System.currentTimeMillis() + 8_000L,
+            deadlineMs = System.currentTimeMillis() + 6_000L,
             urlFor = { "$it/streams/$videoId" },
             parse = { _, body -> pickPipedStreamUrl(videoId, body, quality) }
         )
         if (pipedResult != null) return pipedResult
 
-        // 2. Race Invidious instances (including .onion services) with local stream proxying
+        // 2. Race Invidious instances (8s budget)
         val invidiousHealthy = healthyInvidiousInstances()
         return raceInstances(
-            label = "resolveInvidious($videoId)",
+            label = "resolveInvidious(${Logger.redact(videoId)})",
             instances = invidiousHealthy,
-            deadlineMs = System.currentTimeMillis() + 15_000L,
+            deadlineMs = System.currentTimeMillis() + 8_000L,
             urlFor = { "$it/api/v1/videos/$videoId?local=true" },
             parse = { instance, body -> pickInvidiousStreamUrl(videoId, instance, body, quality) }
         )
@@ -288,14 +266,14 @@ object InvidiousApiClient {
             }
             val url = chosen.get("url")?.asString
             if (!url.isNullOrBlank()) {
-                Logger.info(TAG, "Resolved Piped stream for $videoId (${chosen.get("quality")?.asString}): $url")
+                Logger.info(TAG, "Resolved Piped stream for ${Logger.redact(videoId)} (${chosen.get("quality")?.asString}): $url")
                 return url
             }
         }
 
         val hls = root.get("hls")?.asString
         if (!hls.isNullOrBlank()) {
-            Logger.info(TAG, "Resolved Piped HLS stream for $videoId: $hls")
+            Logger.info(TAG, "Resolved Piped HLS stream for ${Logger.redact(videoId)}: $hls")
             return hls
         }
 
@@ -343,7 +321,7 @@ object InvidiousApiClient {
                 val pair = byQuality[q]
                 if (pair != null) {
                     val finalUrl = formatStreamUrl(pair.first, pair.second)
-                    Logger.info(TAG, "Resolved Invidious stream for $videoId ($q) via $instance")
+                    Logger.info(TAG, "Resolved Invidious stream for ${Logger.redact(videoId)} ($q) via $instance")
                     return finalUrl
                 }
             }
@@ -356,153 +334,8 @@ object InvidiousApiClient {
             }
         }
 
-        val adaptiveFormats = root.getAsJsonArray("adaptiveFormats")
-        if (adaptiveFormats != null && adaptiveFormats.size() > 0) {
-            var bestUrl: String? = null
-            var bestItag = 18
-            var bestBitrate = 0
-            for (el in adaptiveFormats) {
-                val obj = el.asJsonObject
-                val mimeType = obj.get("type")?.asString ?: continue
-                if (!mimeType.startsWith("video/")) continue
-                val url = obj.get("url")?.asString ?: continue
-                val bitrate = obj.get("bitrate")?.asInt ?: 0
-                val itag = obj.get("itag")?.asInt ?: 18
-                if (mimeType.contains("mp4") && bitrate > bestBitrate) {
-                    bestBitrate = bitrate
-                    bestUrl = url
-                    bestItag = itag
-                } else if (bestUrl == null) {
-                    bestUrl = url
-                    bestItag = itag
-                }
-            }
-            if (bestUrl != null) {
-                return formatStreamUrl(bestUrl, bestItag)
-            }
-        }
-
+        // Do NOT fall back to adaptiveFormats: those are video-only or audio-only by definition.
+        // Returning a soundless 1080p stream over Tor causes 10s buffering stalls. Only return muxed formatStreams.
         return null
-    }
-
-    private fun jsonArrayOrNull(body: String): JsonArray? {
-        return try {
-            val root = com.google.gson.JsonParser.parseString(body)
-            if (root.isJsonArray) root.asJsonArray else null
-        } catch (_: Exception) { null }
-    }
-
-    suspend fun searchVideos(query: String, sourceId: String = "api-invidious-search"): List<FeedItem> {
-        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
-        return raceInstances(
-            label = "search '$query'",
-            instances = healthyInvidiousInstances(),
-            deadlineMs = System.currentTimeMillis() + 15_000L,
-            urlFor = { "$it/api/v1/search?q=$encodedQuery&type=video&date=month" },
-            parse = { _, body ->
-                jsonArrayOrNull(body)
-                    ?.let { arr -> parseVideoArray(arr, sourceId) }
-                    ?.takeIf { it.isNotEmpty() }
-            }
-        ) ?: emptyList()
-    }
-
-    suspend fun getTrendingVideos(sourceId: String = "api-invidious-trending"): List<FeedItem> {
-        return raceInstances(
-            label = "trending",
-            instances = healthyInvidiousInstances(),
-            deadlineMs = System.currentTimeMillis() + 15_000L,
-            urlFor = { "$it/api/v1/trending?type=Video" },
-            parse = { _, body ->
-                jsonArrayOrNull(body)
-                    ?.let { arr -> parseVideoArray(arr, sourceId) }
-                    ?.takeIf { it.isNotEmpty() }
-            }
-        ) ?: emptyList()
-    }
-
-    suspend fun searchChannels(query: String): List<String> {
-        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
-        return raceInstances(
-            label = "channel search '$query'",
-            instances = healthyInvidiousInstances(),
-            deadlineMs = System.currentTimeMillis() + 10_000L,
-            urlFor = { "$it/api/v1/search?q=$encodedQuery&type=channel" },
-            parse = { _, body ->
-                val array = jsonArrayOrNull(body) ?: return@raceInstances null
-                val channels = mutableListOf<String>()
-                for (element in array) {
-                    try {
-                        val v = element.asJsonObject
-                        val author = v.get("author")?.asString
-                        if (!author.isNullOrBlank()) {
-                            channels.add(author)
-                        }
-                    } catch (_: Exception) {}
-                }
-                channels.take(3).takeIf { it.isNotEmpty() }
-            }
-        ) ?: emptyList()
-    }
-
-    suspend fun getChannelJoinedTimestamp(authorIdOrName: String): Long? {
-        if (authorIdOrName.isBlank()) return null
-        val encoded = java.net.URLEncoder.encode(authorIdOrName, "UTF-8")
-        return raceInstances(
-            label = "channel joined date",
-            instances = healthyInvidiousInstances(),
-            deadlineMs = System.currentTimeMillis() + 10_000L,
-            urlFor = { "$it/api/v1/channels/$encoded" },
-            parse = { _, body ->
-                val root = com.google.gson.JsonParser.parseString(body).asJsonObject
-                val joinedSec = try { root.get("joined")?.asLong } catch (_: Exception) { null }
-                if (joinedSec != null && joinedSec > 0L) joinedSec * 1000L else null
-            }
-        )
-    }
-
-    private fun parseVideoArray(array: JsonArray, sourceId: String): List<FeedItem> {
-        val items = mutableListOf<FeedItem>()
-        for (element in array) {
-            try {
-                val v = element.asJsonObject
-                val videoId = v.get("videoId")?.asString ?: continue
-                val title = v.get("title")?.asString ?: "Untitled"
-                val author = v.get("author")?.asString ?: "Unknown"
-                val desc = try { v.get("description")?.asString?.take(300) } catch (_: Exception) { null }
-                val published = try { v.get("published")?.asLong?.times(1000) } catch (_: Exception) { System.currentTimeMillis() }
-                val lengthSeconds = try { v.get("lengthSeconds")?.asInt } catch (_: Exception) { null }
-
-                val thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-
-                val durationLabel = if (lengthSeconds != null && lengthSeconds > 0) {
-                    val m = lengthSeconds / 60
-                    val s = lengthSeconds % 60
-                    "${m}:${"%02d".format(s)}"
-                } else null
-
-                val excerpt = buildString {
-                    if (durationLabel != null) append("[$durationLabel] ")
-                    if (desc != null) append(desc)
-                }
-
-                val ytUrl = "https://www.youtube.com/watch?v=$videoId"
-
-                items.add(FeedItem(
-                    id = "yt_api_v2_$videoId",
-                    sourceId = sourceId,
-                    title = title,
-                    url = ytUrl,
-                    author = author,
-                    excerpt = excerpt,
-                    thumbnailUrl = thumbnailUrl,
-                    publishedAt = published ?: 0L,
-                    mediaUrl = ytUrl,
-                    mediaType = "video",
-                    apiSource = "youtube"
-                ))
-            } catch (_: Exception) {}
-        }
-        return items
     }
 }

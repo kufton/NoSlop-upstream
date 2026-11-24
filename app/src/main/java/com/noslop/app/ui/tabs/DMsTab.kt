@@ -59,6 +59,8 @@ import com.noslop.app.ui.components.*
 
 @Composable
 fun DMsTab(viewModel: NoSlopViewModel) {
+    // NOSLOP_SCREEN_SECURITY_V1 — the chat list and every thread drawn here are kept out of screenshots.
+    com.noslop.app.ui.components.SecureWhileShown()
     val peers by viewModel.peers.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val selectedPeerPub by viewModel.selectedPeerPub.collectAsState()
@@ -69,15 +71,24 @@ fun DMsTab(viewModel: NoSlopViewModel) {
     val handle by viewModel.localHandle.collectAsState()
     val dmStep by viewModel.dmTutorialStep.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
-
-    LaunchedEffect(Unit) {
-        viewModel.saveGroundZeroQrToGallery(context)
+    val discoverablePeers by viewModel.discoverablePeers.collectAsState()
+    val burnableKeys by viewModel.burnableKeys.collectAsState()
+    val bannedNodes by viewModel.bannedNodes.collectAsState()
+    val bannedKeys = remember(bannedNodes) { bannedNodes.map { it.publicKeyB64 }.toSet() }
+    val visibleDiscoverablePeers = remember(discoverablePeers, localKeys, burnableKeys, bannedKeys) {
+        discoverablePeers.filter {
+            it.publicKeyB64 != localKeys?.publicKeyB64 &&
+            it.publicKeyB64 != burnableKeys?.publicKeyB64 &&
+            it.publicKeyB64 !in bannedKeys
+        }
     }
+    var selectedDiscoverableNode by remember { mutableStateOf<Peer?>(null) }
 
-    // Auto-complete DM tutorial if the user already has connections (e.g. restored from backup)
-    // or if they successfully add a peer during the tutorial itself.
-    LaunchedEffect(peers.size, dmStep) {
-        if (peers.isNotEmpty() && dmStep in 0..3) {
+    val rawContacts = remember(peers) { peers.filter { it.isTrusted && !it.isTemporary } }
+    // Auto-complete DM tutorial only if the user already has trusted connected contacts (e.g. restored from backup).
+    // Discoverable nodes like the official NoSlop node do not cancel the tutorial.
+    LaunchedEffect(rawContacts.size, dmStep) {
+        if (rawContacts.isNotEmpty() && dmStep in 0..4) {
             viewModel.completeDmTutorial()
         }
     }
@@ -89,6 +100,7 @@ fun DMsTab(viewModel: NoSlopViewModel) {
     var tabCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var myIdRect by remember { mutableStateOf(Rect.Zero) }
     var addPeerRect by remember { mutableStateOf(Rect.Zero) }
+    var discoverableNodeRect by remember { mutableStateOf(Rect.Zero) }
 
     // Intercept hardware back button when viewing a chat thread —
     // return to contacts list instead of minimising the app.
@@ -141,9 +153,29 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                 messages = activeChatMessages,
                 localKeys = localKeys,
                 viewModel = viewModel,
-                onSendMessage = { txt, media, replyTo -> viewModel.sendGroupMessage(activeGroup.groupId, txt, media, replyTo) },
+                onSendMessage = { txt, media, replyTo, privacy -> viewModel.sendGroupMessage(activeGroup.groupId, txt, media, replyTo, privacy) },
                 onBack = { viewModel.selectGroupChat(null) }
             )
+        } else {
+            // Group loading or invalid ID fallback: prevents blank screen lock-out
+            Box(
+                modifier = Modifier.fillMaxSize().background(PrimaryBlack),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = AccentGreen)
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text("Loading group chat...".tr, color = TextLight, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { viewModel.selectGroupChat(null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark, contentColor = TextLight),
+                        border = BorderStroke(1.dp, BorderSubtle)
+                    ) {
+                        Text("Back to DMs".tr, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
     } else {
         // Conversation/Contacts List view
@@ -225,15 +257,41 @@ fun DMsTab(viewModel: NoSlopViewModel) {
             }
 
 
-            val discoverablePeers by viewModel.discoverablePeers.collectAsState()
+            // Discoverable peers state hoisted to DMsTab root scope
             val groupChats by viewModel.groupChats.collectAsState()
-            val pendingRequests = peers.filter { !it.isTrusted && !it.isDiscoverable && it.onionAddress.isNotBlank() && it.onionAddress.endsWith(".onion") }
+            val groupMemberPubKeys = remember(groupChats) {
+                groupChats.flatMap { g ->
+                    try {
+                        com.noslop.app.util.Json.gson.fromJson(g.membersJson, Array<String>::class.java).toList() + g.adminPublicKeyB64
+                    } catch (_: Exception) { emptyList() }
+                }.toSet()
+            }
+            val notifications by viewModel.allNotifications.collectAsState()
+            val pendingConnectionSenderPubs = remember(notifications) {
+                notifications.filter { it.type == "CONNECTION_REQUEST" }.mapNotNull { it.senderPub }.toSet()
+            }
+            val pendingRequests = peers.filter { 
+                !it.isTrusted && !it.isDiscoverable && 
+                it.onionAddress.isNotBlank() && it.onionAddress.endsWith(".onion") &&
+                it.publicKeyB64 !in groupMemberPubKeys &&
+                it.publicKeyB64 in pendingConnectionSenderPubs
+            }
             val rawContacts = peers.filter { it.isTrusted && !it.isTemporary }
             val temporaryContacts = peers.filter { it.isTrusted && it.isTemporary }
+            // D07: requests we sent that have not been answered yet (previously invisible).
+            val outgoingRequests = peers.filter {
+                it.relationship == com.noslop.app.data.PeerRelationship.OUTGOING_PENDING && it.publicKeyB64 !in bannedKeys
+            }
+
+            val eligibleGroupMembers = remember(rawContacts, temporaryContacts, discoverablePeers) {
+                (rawContacts + temporaryContacts + discoverablePeers.filter { it.onionAddress.isNotBlank() })
+                    .distinctBy { it.publicKeyB64 }
+            }
 
             if (showCreateGroupDialog) {
                 CreateGroupDialog(
-                    peers = rawContacts,
+                    peers = eligibleGroupMembers,
+                    ownHandle = handle,
                     onDismiss = { showCreateGroupDialog = false },
                     onCreate = { title, desc, avatarB64, allowInvites, allowSelfRemove, selectedMembers ->
                         viewModel.createGroupChat(title, selectedMembers, avatarB64, desc, allowInvites, allowSelfRemove)
@@ -268,7 +326,7 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(group.title, color = TextLight, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                                     val memberCount = try {
-                                        com.google.gson.Gson().fromJson(group.membersJson, Array<String>::class.java).size
+                                        com.noslop.app.util.Json.gson.fromJson(group.membersJson, Array<String>::class.java).size
                                     } catch (e: Exception) { 1 }
                                     Text("{count} members".tr.replace("{count}", memberCount.toString()), color = TextMuted, fontSize = 12.sp)
                                 }
@@ -294,7 +352,7 @@ fun DMsTab(viewModel: NoSlopViewModel) {
             val contacts = if (selectedFolder == "All") rawContacts else rawContacts.filter { it.customFolder == selectedFolder }
             
             var peerToAssignFolder by remember { mutableStateOf<Peer?>(null) }
-            var selectedDiscoverableNode by remember { mutableStateOf<Peer?>(null) }
+            // selectedDiscoverableNode hoisted to DMsTab root scope
             
             if (peerToAssignFolder != null) {
                 var folderName by remember { mutableStateOf(peerToAssignFolder?.customFolder ?: "") }
@@ -327,7 +385,7 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                                             focusedTextColor = TextLight,
                                             unfocusedTextColor = TextLight
                                         ),
-                                        modifier = Modifier.menuAnchor().fillMaxWidth()
+                                        modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                                     )
                                     ExposedDropdownMenu(
                                         expanded = dropdownExpanded,
@@ -389,86 +447,24 @@ fun DMsTab(viewModel: NoSlopViewModel) {
             if (selectedDiscoverableNode != null) {
                 val peer = selectedDiscoverableNode!!
                 var showConnectWarning by remember { mutableStateOf(false) }
+                LaunchedEffect(peer.publicKeyB64) {
+                    if (peer.onionAddress.isNotBlank()) {
+                        viewModel.requestInventorySync(peer)
+                    }
+                }
 
-                AlertDialog(
-                    onDismissRequest = { selectedDiscoverableNode = null },
-                    title = { Text("User Profile".tr, color = AccentGreen, fontWeight = FontWeight.Bold) },
-                    text = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                            if (peer.authorAvatarB64 != null) {
-                                val bitmap = remember(peer.authorAvatarB64) {
-                                    try {
-                                        val bytes = android.util.Base64.decode(peer.authorAvatarB64, android.util.Base64.DEFAULT)
-                                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                    } catch (e: Exception) { null }
-                                }
-                                if (bitmap != null) {
-                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        androidx.compose.foundation.Image(
-                                            bitmap = bitmap,
-                                            contentDescription = "Avatar".tr,
-                                            modifier = Modifier.size(80.dp).clip(CircleShape),
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(16.dp))
-                                }
-                            }
-                            
-                            var cleanHandle = peer.handle
-                            if (cleanHandle.endsWith(".${peer.tripcode}")) cleanHandle = cleanHandle.removeSuffix(".${peer.tripcode}")
-                            val fullName = "${cleanHandle}.${peer.tripcode}"
-                            val isTrusted = peer.isTrusted
-                            Text(if (isTrusted) fullName else cleanHandle, color = TextLight, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                            
-                            if (!peer.bio.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(peer.bio, color = TextMuted, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(horizontal = 16.dp))
-                            }
-                            
-                            if (peer.isCreator) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Creator Node".tr, color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                if (!peer.fundMeLink.isNullOrBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text("${"Support:".tr} ${peer.fundMeLink}", color = TextLight, fontSize = 12.sp)
-                                }
-                            }
-
-                            if (isTrusted && peer.isTemporary) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Box(
-                                    modifier = Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).background(TemporaryAmber.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text("Temporary Contact".tr, color = TemporaryAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            } else if (isTrusted) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Box(
-                                    modifier = Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).background(AccentGreen.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text("Connected Peer".tr, color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                            
-                            val targetOnion = peer.onionAddress
-                            if (!isTrusted && targetOnion.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(24.dp))
-                                Button(
-                                    onClick = { showConnectWarning = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
-                            ) {
-                                Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Connect".tr, fontWeight = FontWeight.Bold)
-                            }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { selectedDiscoverableNode = null }) { Text("Close".tr, color = AccentGreen) }
-                    },
-                    containerColor = SurfaceDark
+                ContactCardDialog(
+                    peer = peer,
+                    onDismiss = { selectedDiscoverableNode = null },
+                    onDelete = null,
+                    onConnect = if (!peer.isTrusted && peer.onionAddress.isNotBlank()) {
+                        { showConnectWarning = true }
+                    } else null,
+                    viewModel = viewModel,
+                    onNavigateToAuthorFeed = { authorPub, postId ->
+                        selectedDiscoverableNode = null
+                        viewModel.viewAuthorPosts(authorPub, postId)
+                    }
                 )
 
                 if (showConnectWarning) {
@@ -488,7 +484,6 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                                     )
                                     showConnectWarning = false
                                     selectedDiscoverableNode = null
-                                    android.widget.Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Connection request sent via burnable identity"), android.widget.Toast.LENGTH_SHORT).show()
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = Color.White)
                             ) {
@@ -532,7 +527,10 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                             PeerItem(
                                 peer = peer, 
                                 lastMsg = conversations.find { it.chatWithPeerPub == peer.publicKeyB64 }, 
-                                viewModel = viewModel
+                                viewModel = viewModel,
+                                onNavigateToAuthorFeed = { authorPub, postId ->
+                                    viewModel.viewAuthorPosts(authorPub, postId)
+                                }
                             )
                         }
                     }
@@ -552,8 +550,23 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                         PeerItem(peer, conversations.find { it.chatWithPeerPub == peer.publicKeyB64 }, viewModel)
                     }
                 }
+
+                if (outgoingRequests.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "SENT REQUESTS".tr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    }
+                    items(outgoingRequests, key = { "out_" + it.publicKeyB64 }) { peer ->
+                        OutgoingRequestRow(peer = peer, viewModel = viewModel)
+                    }
+                }
                 
-                if (discoverablePeers.isNotEmpty()) {
+                if (visibleDiscoverablePeers.isNotEmpty()) {
                     item {
                         Text(
                             text = "DISCOVERABLE NODES".tr,
@@ -568,9 +581,17 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
                         ) {
-                            items(discoverablePeers, key = { it.publicKeyB64 }) { peer ->
+                            items(visibleDiscoverablePeers, key = { it.publicKeyB64 }) { peer ->
                                 Card(
-                                    modifier = Modifier.width(140.dp).clickable { selectedDiscoverableNode = peer },
+                                    modifier = Modifier.width(140.dp)
+                                        .then(
+                                            if (peer.publicKeyB64 == visibleDiscoverablePeers.firstOrNull()?.publicKeyB64) {
+                                                Modifier.onGloballyPositioned { cardCoords ->
+                                                    tabCoordinates?.let { discoverableNodeRect = it.localBoundingBoxOf(cardCoords, clipBounds = false) }
+                                                }
+                                            } else Modifier
+                                        )
+                                        .clickable { selectedDiscoverableNode = peer },
                                     colors = CardDefaults.cardColors(containerColor = SurfaceDark),
                                     border = BorderStroke(1.dp, if (peer.isCreator) AccentGreen else BorderSubtle)
                                 ) {
@@ -668,7 +689,10 @@ fun DMsTab(viewModel: NoSlopViewModel) {
                             peer = peer, 
                             lastMsg = conversations.find { it.chatWithPeerPub == peer.publicKeyB64 }, 
                             viewModel = viewModel,
-                            onLongPress = { peerToAssignFolder = peer }
+                            onLongPress = { peerToAssignFolder = peer },
+                            onNavigateToAuthorFeed = { authorPub, postId ->
+                                viewModel.viewAuthorPosts(authorPub, postId)
+                            }
                         )
                     }
                 }
@@ -694,7 +718,20 @@ fun DMsTab(viewModel: NoSlopViewModel) {
         if (dmStep == 0) {
             TutorialSpotlight(targetRect = myIdRect, text = "1. Tap to view your ID".tr, onClickTarget = { showShareSheet = true; viewModel.advanceDmTutorial() })
         } else if (dmStep == 2) {
-            TutorialSpotlight(targetRect = addPeerRect, text = "3. Add a new Peer\n(Optional: scan Gabby's QR from gallery to connect with the dev)".tr, onClickTarget = { showScanScreen = true; viewModel.advanceDmTutorial() })
+            TutorialSpotlight(targetRect = addPeerRect, text = "3. Add a new Peer (Scan with camera or select from gallery)".tr, onClickTarget = { showScanScreen = true; viewModel.advanceDmTutorial() })
+        } else if (dmStep == 4) {
+            if (visibleDiscoverablePeers.isNotEmpty()) {
+                TutorialSpotlight(
+                    targetRect = discoverableNodeRect,
+                    text = "5. Discoverable Nodes: This is the official NoSlop node. As your mesh expands, other discoverable nodes will also appear here. Tap to connect!".tr,
+                    onClickTarget = {
+                        selectedDiscoverableNode = visibleDiscoverablePeers.first()
+                        viewModel.completeDmTutorial()
+                    }
+                )
+            } else {
+                viewModel.completeDmTutorial()
+            }
         }
 
         // Render dialogs
@@ -713,12 +750,13 @@ fun DMsTab(viewModel: NoSlopViewModel) {
 
         if (showScanScreen) {
             QRScanScreen(
-                onPeerScannedAndAccepted = { scannedHandle, pubKey, onion, encPub ->
+                onPeerScannedAndAccepted = { scannedHandle, pubKey, onion, encPub, intro ->
                     viewModel.requestConnection(
                         handle = scannedHandle,
                         publicKeyB64 = pubKey,
                         onionAddress = onion,
-                        encPublicKeyB64 = encPub
+                        encPublicKeyB64 = encPub,
+                        intro = intro
                     )
                 },
                 onDismiss = { 
@@ -733,6 +771,61 @@ fun DMsTab(viewModel: NoSlopViewModel) {
     } // Close Box
 }
 
+
+/**
+ * D07: one unanswered outgoing connection request. Because v0.7.0 is a hard handshake-protocol
+ * break, a request to a contact still on an older NoSlop version can never complete; when we have
+ * seen that peer speak the legacy protocol we say so instead of leaving the request silently pending.
+ */
+@Composable
+fun OutgoingRequestRow(peer: Peer, viewModel: NoSlopViewModel) {
+    val isLegacyPeer by produceState(initialValue = false, peer.publicKeyB64) {
+        value = viewModel.isPeerOnLegacyProtocol(peer.publicKeyB64)
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.AccessTime, contentDescription = null, tint = TextMuted, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = peer.handle.ifBlank { peer.publicKeyB64.take(8) },
+                    color = TextLight,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (isLegacyPeer) {
+                    "This contact is running an older NoSlop version. Both of you need to update before you can connect.".tr
+                } else {
+                    "Waiting for them to accept. If nothing happens, they may be offline or on an older NoSlop version.".tr
+                },
+                color = if (isLegacyPeer) DestructiveRed else TextMuted,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.resendConnectionRequest(peer) },
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
+                ) { Text("Re-send".tr, fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { viewModel.cancelOutgoingRequest(peer) },
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DestructiveRed)
+                ) { Text("Cancel Request".tr, fontSize = 12.sp) }
+            }
+        }
+    }
+}
 
 @Composable
 fun TutorialSpotlight(
@@ -765,24 +858,30 @@ fun TutorialSpotlight(
             }
         }
         
-        if (targetRect != Rect.Zero) {
+        run {
             val density = LocalDensity.current
             val config = LocalConfiguration.current
             val screenHeightPx = with(density) { config.screenHeightDp.dp.toPx() }
             val screenWidthPx = with(density) { config.screenWidthDp.dp.toPx() }
-            val yOffset = with(density) { if (targetRect.top > screenHeightPx / 2) targetRect.top.toDp() - 48.dp else targetRect.bottom.toDp() + 16.dp }
+            val yOffset = with(density) {
+                if (targetRect != Rect.Zero) {
+                    if (targetRect.top > screenHeightPx / 2) targetRect.top.toDp() - 48.dp else targetRect.bottom.toDp() + 16.dp
+                } else {
+                    120.dp
+                }
+            }
             
-            val isRightAligned = targetRect.center.x > (screenWidthPx / 2)
-            val xOffset = if (!isRightAligned) {
+            val isRightAligned = targetRect != Rect.Zero && targetRect.center.x > (screenWidthPx / 2)
+            val xOffset = if (!isRightAligned && targetRect != Rect.Zero) {
                 with(density) { maxOf(0.dp, targetRect.left.toDp() - 8.dp) }
-            } else 0.dp // Not used when right aligned
+            } else 0.dp
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .offset(y = yOffset)
                     .padding(horizontal = 16.dp),
-                contentAlignment = if (isRightAligned) Alignment.CenterEnd else Alignment.TopStart
+                contentAlignment = if (isRightAligned) Alignment.CenterEnd else if (targetRect != Rect.Zero) Alignment.TopStart else Alignment.Center
             ) {
                 Text(
                     text = text,
@@ -790,7 +889,7 @@ fun TutorialSpotlight(
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     modifier = Modifier
-                        .then(if (!isRightAligned) Modifier.offset(x = xOffset) else Modifier)
+                        .then(if (!isRightAligned && targetRect != Rect.Zero) Modifier.offset(x = xOffset) else Modifier)
                         .background(Color(0xFFFFCA28), RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
@@ -802,6 +901,7 @@ fun TutorialSpotlight(
 @Composable
 fun CreateGroupDialog(
     peers: List<Peer>,
+    ownHandle: String = "",
     onDismiss: () -> Unit,
     onCreate: (title: String, description: String?, avatarB64: String?, allowInvites: Boolean, allowSelfRemove: Boolean, selectedMemberPubs: List<String>) -> Unit
 ) {
@@ -918,7 +1018,13 @@ fun CreateGroupDialog(
                     Text("Allow members to invite".tr, color = TextLight, fontSize = 12.sp)
                     Switch(
                         checked = allowInvites,
-                        onCheckedChange = { allowInvites = it },
+                        onCheckedChange = { checked ->
+                            allowInvites = checked
+                            if (!checked) {
+                                val permanentPubs = peers.filter { it.isTrusted && !it.isTemporary }.map { it.publicKeyB64 }.toSet()
+                                selectedPubs = selectedPubs.filter { it in permanentPubs }.toSet()
+                            }
+                        },
                         colors = SwitchDefaults.colors(checkedThumbColor = PrimaryBlack, checkedTrackColor = AccentGreen)
                     )
                 }
@@ -940,33 +1046,86 @@ fun CreateGroupDialog(
                 Text("Select Members:".tr, color = TextLight, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Spacer(modifier = Modifier.height(6.dp))
 
-                if (peers.isEmpty()) {
-                    Text("No trusted peers available to invite yet. Connect with peers to add them to groups.".tr, color = TextMuted, fontSize = 12.sp)
+                // The creator is always a member (the admin): shown ticked and greyed out, so it is clear
+                // who the group's own "creator" is, as opposed to discoverable creator nodes listed below.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(PrimaryBlack.copy(alpha = 0.25f))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Checkbox(
+                            checked = true,
+                            onCheckedChange = null,
+                            enabled = false
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(ownHandle.ifBlank { "Me".tr }, color = TextMuted, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text("You (admin)".tr, color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+
+                val displayPeers = remember(peers, allowInvites) {
+                    if (allowInvites) {
+                        peers
+                    } else {
+                        peers.filter { it.isTrusted && !it.isTemporary }
+                    }
+                }
+
+                if (displayPeers.isEmpty()) {
+                    Text(
+                        if (!allowInvites) "No permanent trusted contacts available. Temporary connections filtered out.".tr
+                        else "No contacts or discoverable nodes available to invite yet.".tr,
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
                 } else {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        peers.forEach { peer ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        displayPeers.forEach { peer ->
+                            val isChecked = selectedPubs.contains(peer.publicKeyB64)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isChecked) AccentGreen.copy(alpha = 0.12f) else PrimaryBlack.copy(alpha = 0.4f))
                                     .clickable {
-                                        selectedPubs = if (selectedPubs.contains(peer.publicKeyB64)) {
-                                            selectedPubs - peer.publicKeyB64
-                                        } else {
-                                            selectedPubs + peer.publicKeyB64
-                                        }
+                                        selectedPubs = if (isChecked) selectedPubs - peer.publicKeyB64 else selectedPubs + peer.publicKeyB64
                                     }
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Checkbox(
-                                    checked = selectedPubs.contains(peer.publicKeyB64),
-                                    onCheckedChange = { checked ->
-                                        selectedPubs = if (checked) selectedPubs + peer.publicKeyB64 else selectedPubs - peer.publicKeyB64
-                                    },
-                                    colors = CheckboxDefaults.colors(checkedColor = AccentGreen, checkmarkColor = PrimaryBlack)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(peer.handle, color = TextLight, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedPubs = if (checked) selectedPubs + peer.publicKeyB64 else selectedPubs - peer.publicKeyB64
+                                        },
+                                        colors = CheckboxDefaults.colors(checkedColor = AccentGreen, checkmarkColor = PrimaryBlack)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(peer.handle, color = TextLight, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (peer.isCreator) {
+                                    Box(modifier = Modifier.background(AccentGreen.copy(alpha = 0.2f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                        Text("Creator".tr, color = AccentGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else if (peer.isTemporary) {
+                                    Box(modifier = Modifier.background(TemporaryAmber.copy(alpha = 0.2f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                        Text("Temporary".tr, color = TemporaryAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
                     }
@@ -974,11 +1133,55 @@ fun CreateGroupDialog(
             }
         },
         confirmButton = {
+            var showOpenGroupWarning by remember { mutableStateOf(false) }
+
+            if (showOpenGroupWarning) {
+                AlertDialog(
+                    onDismissRequest = { showOpenGroupWarning = false },
+                    containerColor = SurfaceDark,
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Warning, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(24.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Open Group Warning".tr, color = TextLight, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    text = {
+                        Text(
+                            "Allowing members to invite peers will open this group across the mesh network, enabling anyone in the group to add new members. Members can still choose 'Friends Only' messaging to keep their messages private to direct contacts, and as the admin you can always remove any member at any time. Do you want to proceed?".tr,
+                            color = TextLight,
+                            fontSize = 14.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showOpenGroupWarning = false
+                                onCreate(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, selectedPubs.toList())
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                        ) {
+                            Text("Create Group".tr, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showOpenGroupWarning = false }) {
+                            Text("Review Settings".tr, color = TextMuted)
+                        }
+                    }
+                )
+            }
+
             Button(
                 onClick = {
                     if (title.isNotBlank()) {
-                        onCreate(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, selectedPubs.toList())
-                        onDismiss()
+                        if (allowInvites) {
+                            showOpenGroupWarning = true
+                        } else {
+                            onCreate(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, selectedPubs.toList())
+                            onDismiss()
+                        }
                     }
                 },
                 enabled = title.isNotBlank(),

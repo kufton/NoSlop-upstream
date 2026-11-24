@@ -6,16 +6,16 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.noslop.app.NoSlopApp
 import com.noslop.app.debug.Logger
-import com.noslop.app.net.HttpClientProvider
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
 
 /**
- * Periodically backs up encrypted identity keys and SQLite database
- * to the user's Home Hub over Tor SOCKS5 proxy or local network.
+ * Daily: the encrypted backup (the same Word Cloud encrypted archive as Settings › Backup) goes to
+ * the user's Home Hub, LAN first, then over Tor to the Hub's onion.
+ *
+ * NOSLOP_HUB_OWNER_API_V1: the archive is the raw body of `POST /api/backup/push`, signed by the owner
+ * (HubClient). The Hub keeps the last few (HAINET_NOSLOP_BACKUP_KEEP) and serves the newest at
+ * `GET /api/backup/pull`. Earlier builds sent a multipart form to a route the Hub never had.
+ * Then, in a Hub build in creator mode, the creator identity's hosting on the Hub is brought up to date.
  */
 class HubSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
 
@@ -24,12 +24,6 @@ class HubSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val hubStatus = repo.getAppSetting("hub_deployment_status")
         if (hubStatus.isNullOrBlank()) {
             Logger.debug(TAG, "Hub not deployed/linked. Skipping HubSyncWorker.")
-            return Result.success()
-        }
-
-        val hubAddress = repo.getAppSetting("hub_address") // IP or .onion
-        if (hubAddress.isNullOrBlank()) {
-            Logger.debug(TAG, "Hub address not set. Skipping HubSyncWorker.")
             return Result.success()
         }
 
@@ -47,37 +41,13 @@ class HubSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
                 Logger.error(TAG, "Backup file generation failed.")
                 return Result.retry()
             }
-
-            val requestBody = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart(
-                    "backup",
-                    "noslop_backup.zip",
-                    backupFile.asRequestBody("application/octet-stream".toMediaTypeOrNull())
-                )
-                .build()
-
-            val targetUrl = if (hubAddress.endsWith(".onion")) {
-                "http://$hubAddress:9999/api/backup/push"
+            if (HubClient.pushBackup(repo, backupFile)) {
+                Logger.info(TAG, "Encrypted backup pushed to the Hub (${backupFile.length()} bytes).")
+                try { repo.ensureCreatorHostedOnHub() } catch (e: Exception) { Logger.warn(TAG, "Creator hosting check failed: ${e.message}") }
+                Result.success()
             } else {
-                "http://$hubAddress:9999/api/backup/push"
-            }
-
-            val request = Request.Builder()
-                .url(targetUrl)
-                .post(requestBody)
-                .build()
-
-            Logger.info(TAG, "Pushing encrypted backup to Hub at $targetUrl...")
-            val client = HttpClientProvider.torClient
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    Logger.info(TAG, "Encrypted backup successfully pushed to Hub!")
-                    Result.success()
-                } else {
-                    Logger.warn(TAG, "Hub backup push returned HTTP ${response.code}: ${response.message}")
-                    Result.retry()
-                }
+                Logger.warn(TAG, "Hub backup push failed (Hub unreachable or refused); will retry.")
+                Result.retry()
             }
         } catch (e: Exception) {
             Logger.error(TAG, "HubSyncWorker error: ${e.message}")

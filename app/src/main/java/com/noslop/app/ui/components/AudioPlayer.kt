@@ -21,8 +21,16 @@ import com.noslop.app.ui.PreloadManager
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = null) {
+fun AudioPlayer(
+    url: String,
+    isVisible: Boolean = true,
+    stableKey: String? = null,
+    // Called each time playback actually starts, like VideoPlayer's onPlaybackStarted; mesh audio posts
+    // use it to count as seen.
+    onPlaybackStarted: (() -> Unit)? = null
+) {
     val actualKey = stableKey ?: url
+    val currentOnPlaybackStarted by rememberUpdatedState(onPlaybackStarted)
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
     // --- NOSLOP_MEDIA_PEERS_V1 ---
@@ -36,16 +44,20 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
     var exoPlayer by remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
     var hasError by remember { mutableStateOf(false) }
 
-    DisposableEffect(url, isVisible) {
-        if (isVisible) {
+    // --- NOSLOP_SMOOTH_TEARDOWN_V1 --- see PlaybackPolicy.kt
+    val keepPlayer = rememberHeldTrue(isVisible, PLAYER_UNMOUNT_DELAY_MS, url)
+
+    DisposableEffect(url, keepPlayer) {
+        if (keepPlayer) {
             hasError = false
             
-            val preloaded = PreloadManager.claim(url)
+            val preloaded = PreloadManager.claim(actualKey, url) ?: PreloadManager.claim(url, url)
             val player = if (preloaded != null) {
                 preloaded.apply {
                     playWhenReady = true
                     val resumeMs = PlaybackPositionStore.resumePositionFor(actualKey)
-                    if (resumeMs > 0L) {
+                    // Ignore micro-seeks under 8s to prevent destroying preloaded audio buffer over Tor
+                    if (resumeMs >= 8000L && Math.abs(currentPosition - resumeMs) > 3000L) {
                         Logger.info("AUDIO", "Resuming preloaded audio at ${resumeMs}ms: $url")
                         seekTo(resumeMs)
                     }
@@ -59,6 +71,7 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
                             isPlaying = playing
                             // --- NOSLOP_AUDIO_SPINNER_V1 --- audio is audibly flowing; never show a spinner
                             if (playing) isBuffering = false
+                            if (playing) currentOnPlaybackStarted?.invoke()
                         }
                         override fun onPlaybackStateChanged(state: Int) {
                             val stateStr = when(state) {
@@ -90,7 +103,13 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
                     .build()
                     
                 val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(1500, 15000, 500, 1000)
+                    .setBufferDurationsMs(
+                        10000, // min buffer (10s)
+                        30000, // max buffer (30s)
+                        500,   // buffer for playback (0.5s)
+                        4000   // buffer for playback after rebuffer (4s)
+                    )
+                    .setPrioritizeTimeOverSizeThresholds(true)
                     .build()
 
                 androidx.media3.exoplayer.ExoPlayer.Builder(context)
@@ -98,11 +117,12 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
                     .setLoadControl(loadControl)
                     .setAudioAttributes(audioAttributes, true)
                     .build().apply {
-                        val mediaItem = androidx.media3.common.MediaItem.fromUri(url)
+                        // NOSLOP_MEDIA_ENCRYPTION_V1: an encrypted local file plays through the local media server.
+                        val mediaItem = androidx.media3.common.MediaItem.fromUri(com.noslop.app.ui.playableMediaUrl(url))
                         setMediaItem(mediaItem)
                         volume = 1f
                         val resumeMs = PlaybackPositionStore.resumePositionFor(actualKey)
-                        if (resumeMs > 0L) {
+                        if (resumeMs >= 8000L) {
                             Logger.info("AUDIO", "Resuming audio at ${resumeMs}ms: $url")
                             seekTo(resumeMs)
                         }
@@ -120,6 +140,7 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
                                 isPlaying = playing
                                 // --- NOSLOP_AUDIO_SPINNER_V1 --- audio is audibly flowing; never show a spinner
                                 if (playing) isBuffering = false
+                                if (playing) currentOnPlaybackStarted?.invoke()
                             }
                             override fun onPlaybackStateChanged(state: Int) {
                                 val stateStr = when(state) {
@@ -158,7 +179,10 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
             
             onDispose {
                 try {
-                    PlaybackPositionStore.save(actualKey, player.currentPosition, player.duration)
+                    val pos = player.currentPosition
+                    if (pos >= 8000L) {
+                        PlaybackPositionStore.save(actualKey, pos, player.duration)
+                    }
                 } catch (e: Exception) {
                     Logger.warn("AUDIO", "Failed to save playback position for $url: ${e.message}")
                 }
@@ -173,11 +197,16 @@ fun AudioPlayer(url: String, isVisible: Boolean = true, stableKey: String? = nul
 
     LaunchedEffect(isVisible, exoPlayer) {
         exoPlayer?.let { player ->
+            if (isVisible && player.playbackState == androidx.media3.common.Player.STATE_IDLE && player.playerError == null) {
+                player.prepare() // swiped back after the stop below
+            }
             player.playWhenReady = isVisible
             if (isVisible) {
                 player.play()
             } else {
                 player.pause()
+                kotlinx.coroutines.delay(PLAYER_STOP_DELAY_MS)
+                player.stop()
             }
         }
     }

@@ -29,6 +29,14 @@ fun normalizeFeedItemId(rawId: String, link: String = ""): String {
         val videoId = cleanUrl.substringAfter("youtu.be/").substringBefore("?").substringBefore("#")
         if (videoId.isNotBlank()) return "yt_$videoId"
     }
+    if (cleanUrl.contains("youtube.com/shorts/")) {
+        val videoId = cleanUrl.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("#").trimEnd('/')
+        if (videoId.isNotBlank()) return "yt_$videoId"
+    }
+    if (cleanUrl.contains("youtube.com/embed/")) {
+        val videoId = cleanUrl.substringAfter("youtube.com/embed/").substringBefore("?").substringBefore("#").trimEnd('/')
+        if (videoId.isNotBlank()) return "yt_$videoId"
+    }
     if (rawId.startsWith("yt:") || rawId.startsWith("yt_")) {
         val videoId = rawId.removePrefix("yt:video:").removePrefix("yt:").removePrefix("yt_")
         if (videoId.isNotBlank()) return "yt_$videoId"
@@ -52,6 +60,14 @@ fun normalizeUrlKey(url: String?): String {
     }
     if (clean.contains("youtu.be/")) {
         val videoId = clean.substringAfter("youtu.be/").substringBefore("?").substringBefore("#")
+        if (videoId.isNotBlank()) return "yt_$videoId"
+    }
+    if (clean.contains("youtube.com/shorts/")) {
+        val videoId = clean.substringAfter("youtube.com/shorts/").substringBefore("?").substringBefore("#").trimEnd('/')
+        if (videoId.isNotBlank()) return "yt_$videoId"
+    }
+    if (clean.contains("youtube.com/embed/")) {
+        val videoId = clean.substringAfter("youtube.com/embed/").substringBefore("?").substringBefore("#").trimEnd('/')
         if (videoId.isNotBlank()) return "yt_$videoId"
     }
     
@@ -80,18 +96,22 @@ fun getCanonicalItemKey(item: com.noslop.app.ui.UnifiedItem): String {
             }
         }
         is com.noslop.app.ui.UnifiedItem.Mesh -> {
+            // A clearnet share is keyed by its URL, so the same link shared by several peers shows once;
+            // a post with mesh media by its media URL. Any other mesh post (text) is its own item and is
+            // keyed by its id. It used to be keyed by its first 80 characters, so two text posts that
+            // began alike hid each other, and seeing one marked the other as seen too.
             val post = item.post
             val rawUrl = post.clearnetUrl ?: post.mediaUrl ?: ""
             val normUrl = normalizeUrlKey(rawUrl)
             if (normUrl.isNotBlank()) {
                 "mesh_url_$normUrl"
             } else {
-                val titleKey = (post.clearnetTitle ?: post.content).take(80).trim().lowercase(java.util.Locale.US).replace(Regex("[^a-z0-9]"), "")
-                if (titleKey.length > 10) "mesh_title_$titleKey"
-                else item.id
+                item.id
             }
         }
         is com.noslop.app.ui.UnifiedItem.Tutorial -> item.id
+        is com.noslop.app.ui.UnifiedItem.CreatorDepletion -> item.id
+        is com.noslop.app.ui.UnifiedItem.BreakReminder -> item.id
     }
 }
 
@@ -112,14 +132,20 @@ class EngagementRepository(
      * Record that a content item has been viewed for >5 seconds.
      * History items are never removed (except when the cap is reached, oldest are pruned).
      */
-    suspend fun markAsViewed(itemId: String, itemType: String) = withContext(Dispatchers.IO) {
-        val normId = normalizeFeedItemId(itemId)
+    suspend fun markAsViewed(itemId: String, itemType: String, url: String? = null, canonicalKey: String? = null) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val normId = normalizeFeedItemId(itemId, url ?: "")
         viewedHistoryDao.insertViewedItem(
-            ViewedHistoryItem(itemId = itemId, itemType = itemType)
+            ViewedHistoryItem(itemId = itemId, itemType = itemType, viewedAt = now)
         )
-        if (normId != itemId) {
+        if (normId.isNotBlank() && normId != itemId) {
             viewedHistoryDao.insertViewedItem(
-                ViewedHistoryItem(itemId = normId, itemType = itemType)
+                ViewedHistoryItem(itemId = normId, itemType = itemType, viewedAt = now)
+            )
+        }
+        if (!canonicalKey.isNullOrBlank() && canonicalKey != itemId && canonicalKey != normId) {
+            viewedHistoryDao.insertViewedItem(
+                ViewedHistoryItem(itemId = canonicalKey, itemType = itemType, viewedAt = now)
             )
         }
         // Prune oldest items if we exceed the history limit
@@ -138,26 +164,37 @@ class EngagementRepository(
     /** Reactive flow of all viewed history items (for the History filter UI). */
     val allViewedHistory: Flow<List<ViewedHistoryItem>> = viewedHistoryDao.getAllViewedItems()
 
+    suspend fun getAllViewedHistoryList(): List<ViewedHistoryItem> = withContext(Dispatchers.IO) {
+        viewedHistoryDao.getAllViewedItemsList()
+    }
+
     // --- Swipe Tracking ---
 
     /**
      * Record that the user swiped away a content item.
-     * If the item has been swiped away twice, it is excluded from future aggregations.
-     * Swiping does NOT remove items from the viewed history.
+     * Item is immediately excluded from future aggregations across all of its canonical IDs.
      */
-    suspend fun recordSwipe(itemId: String) = withContext(Dispatchers.IO) {
-        val existing = swipeTrackerDao.getSwipeForItem(itemId)
-        val newCount = (existing?.swipeCount ?: 0) + 1
-        swipeTrackerDao.upsertSwipe(
-            SwipeTracker(
-                itemId = itemId,
-                swipeCount = newCount,
-                lastSwipedAt = System.currentTimeMillis()
+    suspend fun recordSwipe(itemId: String, url: String? = null, canonicalKey: String? = null) = withContext(Dispatchers.IO) {
+        suspend fun recordSingle(id: String) {
+            val existing = swipeTrackerDao.getSwipeForItem(id)
+            val newCount = (existing?.swipeCount ?: 0) + 1
+            swipeTrackerDao.upsertSwipe(
+                SwipeTracker(
+                    itemId = id,
+                    swipeCount = newCount,
+                    lastSwipedAt = System.currentTimeMillis()
+                )
             )
-        )
-        if (newCount >= 1) {
-            Logger.info(TAG, "Item $itemId swiped away $newCount times — excluded from future feeds")
         }
+        recordSingle(itemId)
+        val normId = normalizeFeedItemId(itemId, url ?: "")
+        if (normId.isNotBlank() && normId != itemId) {
+            recordSingle(normId)
+        }
+        if (!canonicalKey.isNullOrBlank() && canonicalKey != itemId && canonicalKey != normId) {
+            recordSingle(canonicalKey)
+        }
+        Logger.info(TAG, "Item $itemId (normId=$normId, cKey=$canonicalKey) swiped away — excluded from future feeds")
     }
 
     /** Get item IDs that have been swiped away >= 2 times. */
@@ -167,7 +204,7 @@ class EngagementRepository(
     }
 
     private suspend fun pruneOldEngagementData() {
-        val ninetyDaysAgo = System.currentTimeMillis() - 90L * 24 * 60 * 60 * 1000L
+        val ninetyDaysAgo = System.currentTimeMillis() - FeedRetention.ENGAGEMENT_RETENTION_MS
         viewedHistoryDao.deleteOlderThan(ninetyDaysAgo)
         swipeTrackerDao.deleteOldSwipes(ninetyDaysAgo)
     }

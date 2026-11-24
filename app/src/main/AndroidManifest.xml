@@ -8,12 +8,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- WorkManager background feed sync (required API 33+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     
-    <!-- Automatic Updates -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Camera for QR code scanning -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -25,6 +24,15 @@
     <!-- Foreground Service permissions for background mesh sync -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- Queries for cross-variant install detection (GitHub com.noslop.app vs Play com.noslop.me.app) -->
+    <queries>
+        <package android:name="com.noslop.app" />
+        <package android:name="com.noslop.me.app" />
+        <!-- D11 (E1): Tor Browser detection for "Open in Tor Browser" (package visibility, API 30+) -->
+        <package android:name="org.torproject.torbrowser" />
+        <package android:name="org.torproject.torbrowser_alpha" />
+    </queries>
 
     <application
         android:name=".NoSlopApp"
@@ -69,7 +77,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode|density|fontScale|keyboard|navigation|touchscreen|locale|layoutDirection|mcc|mnc"
             android:theme="@style/Theme.NoSlop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -18,32 +18,51 @@ class ReactionPacketHandler(
 ) {
     private val TAG = "MESH_HANDLER"
     private val reactionDao = db.reactionDao()
+    // P1-B: add/remove are applied newest-signed-timestamp-wins, so a replayed old "add" cannot undo a "remove".
+    private val ordering = EngagementOrdering(db.appSettingDao())
 
     suspend fun handleReaction(packet: NetworkPacket): Boolean {
         val payload = packet.getReactionPayload() ?: return false
         
-        // Verify signature
-        val payloadToVerify = "${payload.postId}|${payload.reactionType}|${payload.authorId}|${payload.timestamp}"
-        if (!CryptoService.verify(payloadToVerify, payload.signature, payload.authorId)) {
+        // Verify signature (dual-mode: length-prefixed and pipe)
+        val encPayload = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            payload.postId, payload.reactionType, payload.authorId, payload.timestamp.toString()
+        )
+        val pipePayload = "${payload.postId}|${payload.reactionType}|${payload.authorId}|${payload.timestamp}"
+        val isValid = CryptoService.verify(encPayload, payload.signature, payload.authorId) ||
+            CryptoService.verify(pipePayload, payload.signature, payload.authorId)
+        if (!isValid) {
             Logger.warn(TAG, "Reaction signature verification failed for post ${payload.postId} from ${payload.authorId}")
             return false
         }
 
         val reactionId = "${payload.postId}_${payload.authorId}_${payload.reactionType}"
 
-        if (payload.action == "remove") {
-            reactionDao.deleteReactionById(reactionId)
+        val isRemove = payload.action == "remove"
+        val applied = ordering.applyRemote(
+            EngagementOrdering.KIND_REACTION, reactionId, payload.timestamp, isRemove,
+            currentRowTimestamp = { reactionDao.getReactionById(reactionId)?.timestamp }
+        ) {
+            if (isRemove) {
+                reactionDao.deleteReactionById(reactionId)
+            } else {
+                reactionDao.insertReaction(
+                    com.noslop.app.data.MeshReaction(
+                        id = reactionId,
+                        postId = payload.postId,
+                        authorPublicKeyB64 = payload.authorId,
+                        reactionType = payload.reactionType,
+                        timestamp = payload.timestamp,
+                        signature = payload.signature
+                    )
+                )
+            }
+        }
+        if (!applied) {
+            Logger.debug(TAG, "Ignoring stale mesh reaction ${payload.action}: ${payload.reactionType} on ${payload.postId}")
+        } else if (isRemove) {
             Logger.info(TAG, "Removed mesh reaction: ${payload.reactionType} on ${payload.postId}")
         } else {
-            val localReaction = com.noslop.app.data.MeshReaction(
-                id = reactionId,
-                postId = payload.postId,
-                authorPublicKeyB64 = payload.authorId,
-                reactionType = payload.reactionType,
-                timestamp = payload.timestamp,
-                signature = payload.signature
-            )
-            reactionDao.insertReaction(localReaction)
             Logger.info(TAG, "Received and saved mesh reaction: ${payload.reactionType} on ${payload.postId}")
             
             val notifSettings = repo.notificationSettingsFlow.value
@@ -89,7 +108,9 @@ class ReactionPacketHandler(
         val payload = packet.getVotePayload() ?: return false
         
         // Verify signature
-        val payloadToVerify = "${payload.postId}|${payload.voteType}|${payload.authorId}|${payload.timestamp}"
+        val payloadToVerify = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            payload.postId, payload.voteType, payload.authorId, payload.timestamp.toString()
+        )
         if (!CryptoService.verify(payloadToVerify, payload.signature, payload.authorId)) {
             Logger.warn(TAG, "Vote signature verification failed for post ${payload.postId} from ${payload.authorId}")
             return false
@@ -98,20 +119,30 @@ class ReactionPacketHandler(
         val voteId = "${payload.postId}_${payload.authorId}_${payload.voteType}"
         val voteDao = db.voteDao()
 
-        if (payload.action == "remove") {
-            voteDao.deleteVoteById(voteId)
-            Logger.info(TAG, "Removed mesh vote: ${payload.voteType} on ${payload.postId}")
+        val isRemove = payload.action == "remove"
+        val applied = ordering.applyRemote(
+            EngagementOrdering.KIND_VOTE, voteId, payload.timestamp, isRemove,
+            currentRowTimestamp = { voteDao.getVoteById(voteId)?.timestamp }
+        ) {
+            if (isRemove) {
+                voteDao.deleteVoteById(voteId)
+            } else {
+                voteDao.insertVote(
+                    com.noslop.app.data.MeshVote(
+                        id = voteId,
+                        postId = payload.postId,
+                        authorPublicKeyB64 = payload.authorId,
+                        voteType = payload.voteType,
+                        timestamp = payload.timestamp,
+                        signature = payload.signature
+                    )
+                )
+            }
+        }
+        if (!applied) {
+            Logger.debug(TAG, "Ignoring stale mesh vote ${payload.action}: ${payload.voteType} on ${payload.postId}")
         } else {
-            val localVote = com.noslop.app.data.MeshVote(
-                id = voteId,
-                postId = payload.postId,
-                authorPublicKeyB64 = payload.authorId,
-                voteType = payload.voteType,
-                timestamp = payload.timestamp,
-                signature = payload.signature
-            )
-            voteDao.insertVote(localVote)
-            Logger.info(TAG, "Received and saved mesh vote: ${payload.voteType} on ${payload.postId}")
+            Logger.info(TAG, "Applied mesh vote ${payload.action}: ${payload.voteType} on ${payload.postId}")
         }
         return true
     }
@@ -120,7 +151,9 @@ class ReactionPacketHandler(
         val payload = packet.getCommentVotePayload() ?: return false
         
         // Verify signature
-        val payloadToVerify = "${payload.commentId}|${payload.voteType}|${payload.authorId}|${payload.timestamp}"
+        val payloadToVerify = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            payload.commentId, payload.voteType, payload.authorId, payload.timestamp.toString()
+        )
         if (!CryptoService.verify(payloadToVerify, payload.signature, payload.authorId)) {
             Logger.warn(TAG, "Comment Vote signature verification failed for comment ${payload.commentId} from ${payload.authorId}")
             return false
@@ -129,69 +162,96 @@ class ReactionPacketHandler(
         val voteId = "${payload.commentId}_${payload.authorId}_${payload.voteType}"
         val commentVoteDao = db.commentVoteDao()
 
-        if (payload.action == "remove") {
-            commentVoteDao.deleteVoteById(voteId)
-        } else {
-            val localVote = com.noslop.app.data.CommentVote(
-                id = voteId,
-                commentId = payload.commentId,
-                authorPublicKeyB64 = payload.authorId,
-                voteType = payload.voteType,
-                timestamp = payload.timestamp,
-                signature = payload.signature
-            )
-            commentVoteDao.insertVote(localVote)
+        val isRemove = payload.action == "remove"
+        ordering.applyRemote(
+            EngagementOrdering.KIND_COMMENT_VOTE, voteId, payload.timestamp, isRemove,
+            currentRowTimestamp = { commentVoteDao.getVoteById(voteId)?.timestamp }
+        ) {
+            if (isRemove) {
+                commentVoteDao.deleteVoteById(voteId)
+            } else {
+                commentVoteDao.insertVote(
+                    com.noslop.app.data.CommentVote(
+                        id = voteId,
+                        commentId = payload.commentId,
+                        authorPublicKeyB64 = payload.authorId,
+                        voteType = payload.voteType,
+                        timestamp = payload.timestamp,
+                        signature = payload.signature
+                    )
+                )
+            }
         }
         return true
     }
 
     suspend fun handleChatReaction(packet: NetworkPacket): Boolean {
         val reactionPay = packet.getChatReactionPayload() ?: return false
-        val payloadToVerify = "${reactionPay.messageId}|${reactionPay.reactionType}|${reactionPay.authorId}|${reactionPay.timestamp}"
+        val payloadToVerify = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            reactionPay.messageId, reactionPay.reactionType, reactionPay.authorId, reactionPay.timestamp.toString()
+        )
         val isValid = CryptoService.verify(payloadToVerify, reactionPay.signature, reactionPay.authorId)
         if (!isValid) return false
 
         val reactionDao = db.chatReactionDao()
         val reactionId = "${reactionPay.messageId}_${reactionPay.authorId}_${reactionPay.reactionType}"
 
-        if (reactionPay.action == "remove") {
-            reactionDao.deleteReactionById(reactionId)
-        } else {
-            val localReaction = com.noslop.app.data.ChatReaction(
-                id = reactionId,
-                messageId = reactionPay.messageId,
-                authorPublicKeyB64 = reactionPay.authorId,
-                reactionType = reactionPay.reactionType,
-                timestamp = reactionPay.timestamp,
-                signature = reactionPay.signature
-            )
-            reactionDao.insertReaction(localReaction)
+        val isRemove = reactionPay.action == "remove"
+        ordering.applyRemote(
+            EngagementOrdering.KIND_CHAT_REACTION, reactionId, reactionPay.timestamp, isRemove,
+            currentRowTimestamp = { reactionDao.getReactionById(reactionId)?.timestamp }
+        ) {
+            if (isRemove) {
+                reactionDao.deleteReactionById(reactionId)
+            } else {
+                reactionDao.insertReaction(
+                    com.noslop.app.data.ChatReaction(
+                        id = reactionId,
+                        messageId = reactionPay.messageId,
+                        authorPublicKeyB64 = reactionPay.authorId,
+                        reactionType = reactionPay.reactionType,
+                        timestamp = reactionPay.timestamp,
+                        signature = reactionPay.signature
+                    )
+                )
+            }
         }
+        repo.triggerDmSync()
         return true
     }
 
     suspend fun handleCommentReaction(packet: NetworkPacket): Boolean {
         val reactionPay = packet.getCommentReactionPayload() ?: return false
-        val payloadToVerify = "${reactionPay.commentId}|${reactionPay.reactionType}|${reactionPay.authorId}|${reactionPay.timestamp}"
+        val payloadToVerify = com.noslop.app.crypto.CryptoService.encodeForSigning(
+            reactionPay.commentId, reactionPay.reactionType, reactionPay.authorId, reactionPay.timestamp.toString()
+        )
         val isValid = CryptoService.verify(payloadToVerify, reactionPay.signature, reactionPay.authorId)
         if (!isValid) return false
 
         val reactionDao = db.commentReactionDao()
         val reactionId = "${reactionPay.commentId}_${reactionPay.authorId}_${reactionPay.reactionType}"
 
-        if (reactionPay.action == "remove") {
-            reactionDao.deleteReactionById(reactionId)
-        } else {
-            val localReaction = com.noslop.app.data.CommentReaction(
-                id = reactionId,
-                commentId = reactionPay.commentId,
-                authorPublicKeyB64 = reactionPay.authorId,
-                reactionType = reactionPay.reactionType,
-                timestamp = reactionPay.timestamp,
-                signature = reactionPay.signature
-            )
-            reactionDao.insertReaction(localReaction)
-
+        val isRemove = reactionPay.action == "remove"
+        val applied = ordering.applyRemote(
+            EngagementOrdering.KIND_COMMENT_REACTION, reactionId, reactionPay.timestamp, isRemove,
+            currentRowTimestamp = { reactionDao.getReactionById(reactionId)?.timestamp }
+        ) {
+            if (isRemove) {
+                reactionDao.deleteReactionById(reactionId)
+            } else {
+                reactionDao.insertReaction(
+                    com.noslop.app.data.CommentReaction(
+                        id = reactionId,
+                        commentId = reactionPay.commentId,
+                        authorPublicKeyB64 = reactionPay.authorId,
+                        reactionType = reactionPay.reactionType,
+                        timestamp = reactionPay.timestamp,
+                        signature = reactionPay.signature
+                    )
+                )
+            }
+        }
+        if (applied && !isRemove) {
             val notifSettings = repo.notificationSettingsFlow.value
             if (notifSettings.reactions) {
                 val comment = db.commentDao().getCommentById(reactionPay.commentId)

@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -41,6 +43,7 @@ import com.noslop.app.data.GroupChat
 import com.noslop.app.debug.Logger
 import com.noslop.app.mesh.MediaMetadata
 import com.noslop.app.ui.NoSlopViewModel
+import com.noslop.app.ui.compressImageFile
 import com.noslop.app.ui.theme.*
 import com.noslop.app.util.tr
 import java.text.SimpleDateFormat
@@ -53,14 +56,14 @@ fun GroupChatThreadScreen(
     messages: List<ChatMessage>,
     localKeys: CryptoService.IdentityKeys?,
     viewModel: NoSlopViewModel,
-    onSendMessage: (String, MediaMetadata?, String?) -> Unit,
+    onSendMessage: (String, MediaMetadata?, String?, String) -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     val memberCount = remember(group.membersJson) {
         try {
-            com.google.gson.Gson().fromJson(group.membersJson, Array<String>::class.java).size
+            com.noslop.app.util.Json.gson.fromJson(group.membersJson, Array<String>::class.java).size
         } catch (e: Exception) { 1 }
     }
 
@@ -69,8 +72,10 @@ fun GroupChatThreadScreen(
     var showClearConfirm by remember { mutableStateOf(false) }
     var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val isSelectionMode = selectedMessageIds.isNotEmpty()
+    var messagePrivacy by remember { mutableStateOf("public") }
 
     val allPeers by viewModel.peers.collectAsState()
+    val burnableKeys by viewModel.burnableKeys.collectAsState()
 
     // ── Media attachment state ──
     var attachedFile by remember { mutableStateOf<java.io.File?>(null) }
@@ -140,7 +145,7 @@ fun GroupChatThreadScreen(
         }
     }
 
-    suspend fun buildMediaMetadata(file: java.io.File): MediaMetadata {
+    suspend fun buildMediaMetadata(file: java.io.File, senderKeys: CryptoService.IdentityKeys? = null): MediaMetadata {
         val ext = file.extension.lowercase()
         val isGif = ext == "gif" || file.name.endsWith(".gif", ignoreCase = true)
         val mimeType = if (isGif) "image/gif" else (android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream")
@@ -181,41 +186,16 @@ fun GroupChatThreadScreen(
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                 compressionProgress = 0
             }
-            try {
-                val bitmap = com.noslop.app.ui.ExifUtils.decodeOriented(file)
-                if (bitmap != null) {
-                    val imageQuality = viewModel.mediaSettings.value.imageQuality
-                    val maxDim = when(imageQuality) { "low" -> 640; "medium" -> 960; else -> 1280 }
-                    val compressQuality = when(imageQuality) { "low" -> 60; "medium" -> 75; else -> 85 }
-                    val width = bitmap.width
-                    val height = bitmap.height
-                    var newWidth = width
-                    var newHeight = height
-                    if (width > maxDim || height > maxDim) {
-                        val ratio = Math.min(maxDim.toFloat() / width, maxDim.toFloat() / height)
-                        newWidth = (width * ratio).toInt()
-                        newHeight = (height * ratio).toInt()
-                    }
-                    val scaled = if (newWidth != width || newHeight != height) {
-                        android.graphics.Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-                    } else bitmap
-
-                    val compressedFile = java.io.File(context.cacheDir, "compressed_${file.name}.jpg")
-                    val out = java.io.FileOutputStream(compressedFile)
-                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, compressQuality, out)
-                    out.close()
-
-                    if (compressedFile.length() < file.length()) {
-                        finalFile = compressedFile
-                    }
-                }
-            } catch (e: Exception) {
-                Logger.error("CHAT_COMPRESS", "Error compressing image: ${e.message}")
-            }
+            val imageQuality = viewModel.mediaSettings.value.imageQuality
+            finalFile = compressImageFile(file, context.cacheDir, imageQuality)
         }
 
         val mediaId = "group_${type}_${System.currentTimeMillis()}_${finalFile.name}"
         com.noslop.app.mesh.MediaManager.copyFileToMediaDirectory(finalFile, type, mediaId)
+        val sha256Hex = com.noslop.app.mesh.MediaManager.computeSha256(finalFile)
+
+        val activeOnion = senderKeys?.onionAddress ?: localKeys?.onionAddress
+        val activeOwner = senderKeys?.publicKeyB64 ?: localKeys?.publicKeyB64
 
         return MediaMetadata(
             id = mediaId,
@@ -223,10 +203,11 @@ fun GroupChatThreadScreen(
             mimeType = mimeType,
             size = finalFile.length(),
             chunkCount = (finalFile.length() / (256 * 1024)).toInt() + 1,
-            originNode = localKeys?.onionAddress,
-            ownerId = localKeys?.publicKeyB64,
+            originNode = activeOnion,
+            ownerId = activeOwner,
             thumbnailB64 = com.noslop.app.mesh.MediaManager.generateTinyThumbnail(finalFile, type),
-            filename = file.name
+            filename = file.name,
+            sha256 = sha256Hex
         )
     }
 
@@ -238,8 +219,9 @@ fun GroupChatThreadScreen(
             allPeers = allPeers,
             myPubKey = localKeys?.publicKeyB64,
             myHandle = localHandle,
-            onUpdateGroup = { title, desc, avatarB64, allowInviting, allowSelfRemove, members ->
-                viewModel.updateGroupChat(group.groupId, title, desc, avatarB64, allowInviting, allowSelfRemove, members)
+            myBurnablePubKey = burnableKeys?.publicKeyB64,
+            onUpdateGroup = { title, desc, avatarB64, allowInviting, allowSelfRemove, members, bannedMembers ->
+                viewModel.updateGroupChat(group.groupId, title, desc, avatarB64, allowInviting, allowSelfRemove, members, bannedMembers)
             },
             onLeaveGroup = {
                 viewModel.leaveGroupChat(group.groupId)
@@ -316,7 +298,8 @@ fun GroupChatThreadScreen(
         return
     }
 
-    val isAdmin = localKeys != null && group.adminPublicKeyB64 == localKeys.publicKeyB64
+    val isAdmin = (localKeys != null && group.adminPublicKeyB64 == localKeys.publicKeyB64) ||
+                  (burnableKeys != null && group.adminPublicKeyB64 == burnableKeys?.publicKeyB64)
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().background(PrimaryBlack).imePadding()) {
@@ -350,7 +333,7 @@ fun GroupChatThreadScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
                 }
                 GroupAvatarDisplay(avatarB64 = group.avatarB64, size = 32)
                 Spacer(modifier = Modifier.width(8.dp))
@@ -447,7 +430,7 @@ fun GroupChatThreadScreen(
             contentPadding = PaddingValues(vertical = 8.dp)
         ) {
             items(messages) { msg ->
-                val isMyMessage = msg.senderPub == localKeys?.publicKeyB64
+                val isMyMessage = msg.senderPub == localKeys?.publicKeyB64 || (burnableKeys != null && msg.senderPub == burnableKeys?.publicKeyB64)
                 val senderPeer = allPeers.find { it.publicKeyB64 == msg.senderPub }
                 val handleFromGroup = memberHandlesMap[msg.senderPub]
                 val senderName = when {
@@ -560,16 +543,26 @@ fun GroupChatThreadScreen(
                                                         val saved = com.noslop.app.mesh.MediaManager.exportToPublicDownloads(context, mid, meta?.filename ?: mid)
                                                         if (saved) android.widget.Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Saved to Downloads"), android.widget.Toast.LENGTH_SHORT).show()
                                                     } else {
-                                                        val meta = parsedMediaMetadata ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
                                                         val onionToUse = senderPeer?.onionAddress?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
-                                                            ?: meta?.originNode?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
-                                                        if (meta != null) viewModel.startMediaDownload(meta, onionToUse)
+                                                            ?: parsedMediaMetadata?.originNode?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
+                                                        val finalMeta = parsedMediaMetadata
+                                                            ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
+                                                            ?: MediaMetadata(
+                                                                id = mid,
+                                                                type = msg.mediaType ?: "file",
+                                                                mimeType = "application/octet-stream",
+                                                                size = 0L,
+                                                                chunkCount = 999,
+                                                                originNode = onionToUse,
+                                                                ownerId = msg.senderPub
+                                                            )
+                                                        viewModel.startMediaDownload(finalMeta, onionToUse)
                                                     }
                                                 }.padding(12.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(28.dp))
+                                                    Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(28.dp))
                                                     Spacer(modifier = Modifier.width(8.dp))
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(parsedMediaMetadata?.filename ?: "Attached File", color = TextLight, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -589,24 +582,43 @@ fun GroupChatThreadScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 if (isGif) {
-                                                    val gifModel: Any? = if (mid.startsWith("noslop-gif://")) {
-                                                        val url = mid.removePrefix("noslop-gif://")
-                                                        if (url.startsWith("data:image/gif;base64,")) android.util.Base64.decode(url.substringAfter("base64,"), android.util.Base64.DEFAULT) else url
-                                                    } else if (localFile != null) localFile else null
+                                                    val rawGifUrl = if (mid.startsWith("noslop-gif://")) mid.removePrefix("noslop-gif://") else ""
+                                                    val isRemoteWeb = rawGifUrl.startsWith("http://") || rawGifUrl.startsWith("https://")
+                                                    var allowRemoteLoad by remember(mid) { mutableStateOf(!isRemoteWeb) }
 
-                                                    val gifImageLoader = remember {
-                                                        coil.ImageLoader.Builder(context)
-                                                            .okHttpClient { com.noslop.app.net.HttpClientProvider.activeClearnetClient }
-                                                            .components {
-                                                                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                                                                    add(coil.decode.ImageDecoderDecoder.Factory())
-                                                                }
-                                                                add(coil.decode.GifDecoder.Factory())
+                                                    if (isRemoteWeb && !allowRemoteLoad) {
+                                                        val host = try { android.net.Uri.parse(rawGifUrl).host ?: "remote host" } catch (_: Exception) { "remote host" }
+                                                        Box(
+                                                            modifier = Modifier.fillMaxWidth().height(80.dp).clip(RoundedCornerShape(8.dp)).background(PrimaryBlack.copy(alpha = 0.6f)).clickable { allowRemoteLoad = true },
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(8.dp)) {
+                                                                Icon(Icons.Default.Image, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(24.dp))
+                                                                Spacer(modifier = Modifier.height(4.dp))
+                                                                Text("Tap to load GIF from {host}".tr.replace("{host}", host), color = TextLight, fontSize = 11.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                                                             }
-                                                            .build()
-                                                    }
+                                                        }
+                                                    } else {
+                                                        val gifModel: Any? = if (mid.startsWith("noslop-gif://")) {
+                                                            val url = mid.removePrefix("noslop-gif://")
+                                                            if (url.startsWith("data:image/gif;base64,")) android.util.Base64.decode(url.substringAfter("base64,"), android.util.Base64.DEFAULT) else url
+                                                        } else if (localFile != null) localFile else null
 
-                                                    coil.compose.AsyncImage(model = gifModel, imageLoader = gifImageLoader, contentDescription = "GIF".tr, contentScale = androidx.compose.ui.layout.ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                                        val gifImageLoader = remember {
+                                                            coil.ImageLoader.Builder(context)
+                                                                .okHttpClient { com.noslop.app.net.HttpClientProvider.activeClearnetClient }
+                                                                .components {
+                                                                    com.noslop.app.ui.EncryptedMediaImages.install(this) // NOSLOP_MEDIA_ENCRYPTION_V1
+                                                                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                                                                        add(coil.decode.ImageDecoderDecoder.Factory())
+                                                                    }
+                                                                    add(coil.decode.GifDecoder.Factory())
+                                                                }
+                                                                .build()
+                                                        }
+
+                                                        coil.compose.AsyncImage(model = gifModel, imageLoader = gifImageLoader, contentDescription = "GIF".tr, contentScale = androidx.compose.ui.layout.ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                                    }
                                                 } else if (!isVideo && localFile != null) {
                                                     coil.compose.AsyncImage(model = localFile, contentDescription = "Media".tr, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
                                                 } else if (isVideo) {
@@ -622,10 +634,20 @@ fun GroupChatThreadScreen(
                                             val progress = downloadProgress[mid] ?: 0
                                             Box(
                                                 modifier = Modifier.fillMaxWidth().height(100.dp).clip(RoundedCornerShape(8.dp)).border(1.dp, BorderSubtle, RoundedCornerShape(8.dp)).background(PrimaryBlack.copy(alpha = 0.5f)).clickable {
-                                                    val meta = parsedMediaMetadata ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
                                                     val onionToUse = senderPeer?.onionAddress?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
-                                                        ?: meta?.originNode?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
-                                                    if (meta != null) viewModel.startMediaDownload(meta, onionToUse)
+                                                        ?: parsedMediaMetadata?.originNode?.takeIf { it.isNotBlank() && it.endsWith(".onion") }
+                                                    val finalMeta = parsedMediaMetadata
+                                                        ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
+                                                        ?: MediaMetadata(
+                                                            id = mid,
+                                                            type = msg.mediaType ?: "image",
+                                                            mimeType = if (isGif) "image/gif" else if (isVideo) "video/mp4" else "application/octet-stream",
+                                                            size = 0L,
+                                                            chunkCount = 999,
+                                                            originNode = onionToUse,
+                                                            ownerId = msg.senderPub
+                                                        )
+                                                    viewModel.startMediaDownload(finalMeta, onionToUse)
                                                 },
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -745,6 +767,43 @@ fun GroupChatThreadScreen(
             }
         }
 
+        // Privacy mode selector pill
+        Row(
+            modifier = Modifier.fillMaxWidth().background(SurfaceDark).padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Message Audience:".tr, color = TextMuted, fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    color = if (messagePrivacy == "public") AccentGreen else PrimaryBlack,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.clickable { messagePrivacy = "public" }
+                ) {
+                    Text(
+                        text = "🌐 All Members".tr,
+                        color = if (messagePrivacy == "public") PrimaryBlack else TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                Surface(
+                    color = if (messagePrivacy == "friends") AccentGreen else PrimaryBlack,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.clickable { messagePrivacy = "friends" }
+                ) {
+                    Text(
+                        text = "👥 Friends Only".tr,
+                        color = if (messagePrivacy == "friends") PrimaryBlack else TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
         // Input bar
         ChatInputBar(
             viewModel = viewModel,
@@ -754,21 +813,26 @@ fun GroupChatThreadScreen(
             onSendMessage = { text ->
                 val fileToProcess = attachedFile
                 val replyId = replyingToMessageId
+                val privacy = messagePrivacy
                 attachedFile = null
                 replyingToMessageId = null
                 if (fileToProcess != null) {
                     isProcessingMedia = true
                     compressionProgress = null
                     coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                        val mediaMetadata = buildMediaMetadata(fileToProcess)
+                        // R3b: stamp the attachment with the identity the message is actually sent as
+                        // (its member key). Using the burnable key whenever one existed pointed every
+                        // download at an onion that is not the sender's member identity.
+                        val activeSender = viewModel.groupSenderIdentity(group.groupId, privacy) ?: localKeys
+                        val mediaMetadata = buildMediaMetadata(fileToProcess, activeSender)
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                             isProcessingMedia = false
                             compressionProgress = null
-                            onSendMessage(text, mediaMetadata, replyId)
+                            onSendMessage(text, mediaMetadata, replyId, privacy)
                         }
                     }
                 } else {
-                    onSendMessage(text, null, replyId)
+                    onSendMessage(text, null, replyId, privacy)
                 }
             },
             onLaunchFilePicker = { filePickerLauncher.launch("*/*") },

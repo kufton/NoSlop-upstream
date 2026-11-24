@@ -31,6 +31,10 @@ fun main(args: Array<String>) = runBlocking {
         }
     }
 
+    // NOSLOP_SEC_F10_V1: this test leaf keeps no contact list, so every sender is "unknown". Opt in to
+    // those explicitly (the app does not) so the auto-reply demo keeps working.
+    client.onUnknownDm = client.onDm
+
     client.connect("127.0.0.1", port, null)
     println("[leaf] connected to hub 127.0.0.1:$port as ${identity.handle} — node ${client.nodeId.take(16)}…")
     val card = client.contactCard()

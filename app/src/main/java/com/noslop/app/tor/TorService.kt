@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first  // NOSLOP_TOR_CIRCUIT_V1
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -47,147 +48,21 @@ object TorService {
     }
 
     /**
-     * NOSLOP_TOR_CIRCUIT_V1
-     *
-     * Ask Tor for a fresh set of circuits (SIGNAL NEWNYM).
-     *
-     * Why this matters: googlevideo URLs are IP-locked to the exit that
-     * resolved them, and large exits are routinely blocked by Google. In the
-     * captured log every one of 27 stream URLs carried ip=185.220.101.15 and
-     * only one video ever played — a blocked exit, not a broken app.
-     *
-     * A new circuit means a new exit, which is very likely not blocked. This is
-     * the privacy-preserving answer to the problem: change route, never leave
-     * Tor.
-     *
-     * NEWNYM is rate-limited by Tor itself, so callers should not spam it.
-     *
-     * --- NOSLOP_NEWNYM_COOLDOWN_V1 ---
-     * That instruction was advice, not a guarantee, and the callers did not
-     * follow it: the 13:42 capture shows eighteen rotations in sixty-three
-     * seconds, fired independently by ~10 concurrent stream resolves. NEWNYM
-     * is process-wide — it discards the circuit the visible video is streaming
-     * through, which is precisely why several slides sat at bufPos=0 for
-     * twenty-plus seconds while the resolver "helpfully" rotated underneath
-     * them.
-     *
-     * The gate below is now the guarantee. A rotation is a shared, destructive
-     * resource: one at a time, and not more often than once every
-     * [NEWNYM_MIN_INTERVAL_MS]. A caller that is refused gets `false` and
-     * should treat it as "this route is what you have — try something else",
-     * not as an error.
-     */
-    private val newnymMutex = kotlinx.coroutines.sync.Mutex()
-
-    @Volatile
-    private var lastNewnymAtMs = 0L
-
-    /** Tor's own NEWNYM rate limit is ~10s; a streaming video needs far more
-     *  breathing room than that to rebuild and fill a buffer. */
-    private const val NEWNYM_MIN_INTERVAL_MS = 60_000L
-
-    // --- NOSLOP_ADAPTIVE_ROTATION_V1 ---
-    // The 60s gate above was right about the danger and wrong to apply it
-    // unconditionally. Rotating mid-stream caused the round-2 failure;
-    // rotating while nothing is playing costs nothing and is the ONLY remedy
-    // for landing on an exit YouTube has gated, which the 19:28 capture shows
-    // costing a full minute per affected video.
-    //
-    // The discriminator is not elapsed time, it is whether bytes are moving.
-    private const val NEWNYM_IDLE_INTERVAL_MS = 15_000L
-
-    /** How recently the buffer must have advanced to count as "streaming". */
-    private const val MEDIA_ACTIVE_WINDOW_MS = 10_000L
-
-    // --- NOSLOP_COOPERATIVE_ROTATION_V1 ---
-    // A rotation performed by ANYONE moves EVERYONE onto a new exit — NEWNYM
-    // is process-wide. So when three concurrent resolves are all refused by
-    // the same gated exit and all ask to rotate, the two that lose the race
-    // are still on a fresh circuit a moment later. Reporting `false` to them
-    // and letting them read it as "nothing changed, give up" threw away
-    // exactly the retry that would have worked.
-    //
-    // Within this window, "someone else just rotated" is as good as "I
-    // rotated" and the caller should proceed.
-    private const val CIRCUIT_CONSIDERED_FRESH_MS = 30_000L
-
-    @Volatile
-    private var lastMediaProgressAtMs = 0L
-
-    /**
      * Called from the playback sampler whenever a player's buffer advances.
-     * Cheap by design — a timestamp write, no allocation — because it runs on
-     * every sample of every visible video.
+     * Cheap by design — no allocation — because it runs on every sample of every visible video.
+     * Clears any active blocked message once progress is confirmed.
      */
+    fun isNetworkAvailable(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     fun noteMediaProgress() {
-        lastMediaProgressAtMs = System.currentTimeMillis()
-    }
-
-    private fun mediaIsStreaming(): Boolean =
-        System.currentTimeMillis() - lastMediaProgressAtMs < MEDIA_ACTIVE_WINDOW_MS
-
-    suspend fun requestNewCircuit(): Boolean {
-        if (!newnymMutex.tryLock()) {
-            Logger.info(TAG, "Skipping NEWNYM — another rotation is already in flight")
-            return false
-        }
-        try {
-            // --- NOSLOP_ADAPTIVE_ROTATION_V1 ---
-            val streaming = mediaIsStreaming()
-            val requiredIntervalMs =
-                if (streaming) NEWNYM_MIN_INTERVAL_MS else NEWNYM_IDLE_INTERVAL_MS
-            val sinceMs = System.currentTimeMillis() - lastNewnymAtMs
-            if (lastNewnymAtMs != 0L && sinceMs < requiredIntervalMs) {
-                // --- NOSLOP_COOPERATIVE_ROTATION_V1 ---
-                // The caller wants to know whether it is on a fresh exit, not
-                // whether it personally issued the NEWNYM. A rotation seconds
-                // ago — by a sibling resolve refused on the same gated exit —
-                // has already given it one.
-                if (!streaming && sinceMs < CIRCUIT_CONSIDERED_FRESH_MS) {
-                    Logger.info(
-                        TAG,
-                        "Not rotating — another caller rotated ${sinceMs / 1000}s ago, so this " +
-                            "circuit is already fresh. Reporting success so the caller retries " +
-                            "on it instead of giving up."
-                    )
-                    return true
-                }
-                val why = if (streaming) {
-                    "because a video is streaming right now and rotating would kill its circuit."
-                } else {
-                    "even with nothing streaming."
-                }
-                Logger.info(
-                    TAG,
-                    "Skipping NEWNYM — rotated ${sinceMs / 1000}s ago, minimum interval is " +
-                        "${requiredIntervalMs / 1000}s $why"
-                )
-                return false
-            }
-            val ok = doRequestNewCircuit()
-            if (ok) lastNewnymAtMs = System.currentTimeMillis()
-            return ok
-        } finally {
-            newnymMutex.unlock()
-        }
-    }
-
-    private suspend fun doRequestNewCircuit(): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        try {
-            val channel = TorControlChannel.open() ?: run {
-                Logger.warn(TAG, "NEWNYM: control channel unavailable")
-                return@withContext false
-            }
-            channel.use { ch ->
-                ch.send("SIGNAL NEWNYM")
-                val resp = ch.readLine()
-                val ok = resp != null && resp.startsWith("250")
-                Logger.info(TAG, "SIGNAL NEWNYM -> $resp")
-                ok
-            }
-        } catch (e: Exception) {
-            Logger.warn(TAG, "requestNewCircuit failed: ${e.message}")
-            false
+        if (_torBlockedMessage.value != null) {
+            _torBlockedMessage.value = null
         }
     }
 
@@ -201,21 +76,23 @@ object TorService {
      */
     suspend fun awaitReady(timeoutMs: Long = 90_000L): Boolean {
         if (_torState.value == TorState.READY) return true
-        setTorStatusMessage("Waiting for Tor to connect…")
+        // R4: Android refused to start Tor while the app was in the background; nothing will make it
+        // READY until the app is foregrounded, so callers fail fast (their work goes to the outbox).
+        if (startBlockedInBackground && _torState.value == TorState.IDLE) return false
         val ok = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
             _torState.first { it == TorState.READY || it == TorState.FAILED }
         }
         val ready = ok == TorState.READY
-        setTorStatusMessage(
-            if (ready) null
-            else "Tor could not connect. NoSlop will not fetch anything outside Tor."
-        )
         return ready
     }
 
     // Unmanaged coroutine scope is fine here — TorService is a process-lifetime singleton.
     // It is initialised once in NoSlopApp.onCreate() and never torn down independently.
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // E1: uncaught exceptions are logged (AppScopes.exceptionHandler) instead of ending the process.
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + com.noslop.app.util.AppScopes.exceptionHandler)
+
+    /** NOSLOP_TOR_SINGLE_START_V1: guards the check-and-claim at the start of [startTor]. */
+    private val startLock = Any()
 
     // FIX: Initial state is IDLE (not STARTING) so that the first startTor() call
     // always proceeds rather than hitting the idempotency guard and returning early.
@@ -223,6 +100,9 @@ object TorService {
     val torState: StateFlow<TorState> = _torState.asStateFlow()
 
     private var bootstrapJob: kotlinx.coroutines.Job? = null
+    private var networkCallbackRegistered = false
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var appContext: Context? = null
     private var currentPrivateKeyB64: String? = null
     private var currentBurnablePrivateKeyB64: String? = null
     var currentBurnableOnionAddress: String? = null
@@ -232,13 +112,89 @@ object TorService {
     private var activeMainServiceId: String? = null
     private var activeBurnableServiceId: String? = null
 
+    /**
+     * NOSLOP_SEC_F07_V1: one hidden-service change at a time. Registration is started from several
+     * places (Tor becoming ready, a new identity, the Hub handing the creator onion back); run side by
+     * side, two of them could both see "not registered", both send ADD_ONION, and the loser got Tor's
+     * "Onion address collision" reply. Held around every check-then-ADD_ONION / DEL_ONION sequence.
+     */
+    private val hiddenServiceMutex = kotlinx.coroutines.sync.Mutex()
+
+    /** True after Android refused to start the Tor service from the background (cleared on the next start). */
+    @Volatile var startBlockedInBackground: Boolean = false
+        private set
+
+    // --- NOSLOP_TOR_OWN_PORTS_V1 --- (TorPortOwnership, docs/TECHNICAL_REFERENCE.md §16.55)
+    // Something answering on SOCKS_PORT is not proof that it is our Tor: on 2026-11-17 the Play build
+    // sent everything through the GitHub build's Tor. Our daemon proves itself by answering on our
+    // private control socket or by broadcasting ON; evidence older than the current start does not count.
+    /** When the current daemon was launched. */
+    @Volatile private var daemonStartedAtMs: Long = 0L
+    /** When our own daemon last broadcast ON (tor-android sends it after its control connection and a first circuit). */
+    @Volatile private var lastOwnStatusOnAtMs: Long = 0L
+
+    private fun ownDaemonConfirmed(): Boolean = TorPortOwnership.ownDaemonConfirmed(
+        daemonStartedAtMs = daemonStartedAtMs,
+        lastControlOpenAtMs = TorControlChannel.lastOpenedAtMs,
+        lastOwnStatusOnAtMs = lastOwnStatusOnAtMs
+    )
+
+    /** Refuses the Tor on SOCKS_PORT: FAILED stops every Tor-routed request and mesh send, and the user is told. */
+    private fun refuseForeignTor(reason: String) {
+        Logger.error(
+            TAG,
+            "SECURITY: the Tor answering on $PROXY_HOST:$SOCKS_PORT is not NoSlop's own daemon ($reason). " +
+                "Refusing to use it: another app holds NoSlop's Tor port."
+        )
+        _torState.value = TorState.FAILED
+        setTorStatusMessage(
+            com.noslop.app.util.LanguageManager.translate("Tor could not connect: another app is using NoSlop's Tor port {port}. Close that app or restart your phone, then tap Retry.")
+                .replace("{port}", SOCKS_PORT.toString())
+        )
+    }
+
+    /** What [waitForBootstrap] found. */
+    private enum class BootstrapOutcome {
+        /** Our daemon reached 100% and its SOCKS listener is ours (or could not be read; see the log). */
+        COMPLETE,
+        /** Not proven within the time; the caller may fall back to an end-to-end routing check. */
+        INCOMPLETE,
+        /** Our daemon answered and reports no SOCKS listener on our port: whatever answers there is not ours. */
+        FOREIGN_SOCKS
+    }
+
+    /**
+     * R4: hidden services added with ADD_ONION live inside one Tor process. When that process stops,
+     * they are gone, so the "already active" bookkeeping must be forgotten — otherwise the restarted
+     * daemon never gets ADD_ONION and this node's .onion stays unreachable until the app is killed.
+     */
+    internal fun forgetRegisteredHiddenServices(reason: String) {
+        if (activeMainServiceId != null || activeBurnableServiceId != null) {
+            Logger.info(TAG, "Forgetting registered hidden services ($reason); they will be re-registered on the next READY")
+        }
+        activeMainServiceId = null
+        activeBurnableServiceId = null
+    }
+
+    /** Test/diagnostic view of the bookkeeping that decides whether ADD_ONION is skipped. */
+    internal fun registeredServiceIds(): Pair<String?, String?> = activeMainServiceId to activeBurnableServiceId
+
 
     private val torStatusReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: android.content.Intent?) {
             val status = intent?.getStringExtra(org.torproject.jni.TorService.EXTRA_STATUS)
+            // NOSLOP_TOR_OWN_PORTS_V1: tor-android addresses its status to our package; one naming another
+            // package is not about our daemon.
+            val sender = intent?.getStringExtra(org.torproject.jni.TorService.EXTRA_SERVICE_PACKAGE_NAME)
+            val ourPackage = (appContext ?: context)?.packageName
+            if (ourPackage != null && !TorPortOwnership.isOwnStatusBroadcast(sender, ourPackage)) {
+                Logger.warn(TAG, "Ignoring a Tor status broadcast ($status) from another app: $sender")
+                return
+            }
             Logger.info(TAG, "Tor daemon status broadcast: $status")
             when (status) {
                 org.torproject.jni.TorService.STATUS_ON -> {
+                    lastOwnStatusOnAtMs = System.currentTimeMillis()
                     // --- NOSLOP_BOOTSTRAP_TRUTH_V1 ---
                     // STATUS_ON means the daemon PROCESS is up. It says nothing
                     // about circuits, and the old code's "Circuits built" was a
@@ -253,6 +209,8 @@ object TorService {
                     }
                 }
                 org.torproject.jni.TorService.STATUS_OFF -> {
+                    lastOwnStatusOnAtMs = 0L
+                    forgetRegisteredHiddenServices("Tor daemon OFF")
                     if (_torState.value != TorState.STARTING) {
                         _torState.value = TorState.FAILED
                     }
@@ -260,6 +218,46 @@ object TorService {
                 org.torproject.jni.TorService.STATUS_STARTING -> {
                     _torState.value = TorState.STARTING
                 }
+            }
+        }
+    }
+
+    fun stopTor(context: Context) {
+        Logger.info(TAG, "Stopping Tor daemon...")
+        bootstrapJob?.cancel()
+        _torState.value = TorState.IDLE
+        forgetRegisteredHiddenServices("stopTor")
+        try {
+            TorControlChannel.open(connectTimeoutMs = 800, readTimeoutMs = 800)?.use { ch ->
+                ch.send("SIGNAL HALT")
+            }
+        } catch (e: Exception) {
+            Logger.debug(TAG, "SIGNAL HALT on stopTor was ignored or closed: ${e.message}")
+        }
+
+        try {
+            val stopIntent = android.content.Intent(context, org.torproject.jni.TorService::class.java).apply {
+                action = "org.torproject.android.intent.action.STOP"
+            }
+            context.stopService(stopIntent)
+        } catch (e: Exception) {
+            Logger.debug(TAG, "Stop TorService intent failed: ${e.message}")
+        }
+
+        try {
+            context.unregisterReceiver(torStatusReceiver)
+        } catch (e: Exception) {
+            Logger.debug(TAG, "torStatusReceiver unregister notice: ${e.message}")
+        }
+
+        if (networkCallbackRegistered) {
+            try {
+                val cm = (appContext ?: context).getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                networkCallback?.let { cm?.unregisterNetworkCallback(it) }
+                networkCallback = null
+                networkCallbackRegistered = false
+            } catch (e: Exception) {
+                Logger.debug(TAG, "networkCallback unregister notice: ${e.message}")
             }
         }
     }
@@ -281,10 +279,53 @@ object TorService {
         forceRestart: Boolean = false
     ) {
         if (forceRestart) {
-            Logger.info(TAG, "Force restart requested. Resetting Tor bootstrap state...")
-            bootstrapJob?.cancel()
-            _torState.value = TorState.IDLE
-        } else if (_torState.value == TorState.READY || _torState.value == TorState.STARTING || _torState.value == TorState.PROXY_READY) {
+            Logger.info(TAG, "Force restart requested. Terminating Tor daemon and purging stale cache...")
+            stopTor(context)
+            // Wait up to 2 seconds for Tor process and port 9050 to fully close
+            var waitCount = 0
+            while (waitCount < 10) {
+                val stillOpen = try {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress(PROXY_HOST, SOCKS_PORT), 150)
+                        true
+                    }
+                } catch (_: Exception) { false }
+                if (!stillOpen) break
+                try { Thread.sleep(200) } catch (_: Exception) {}
+                waitCount++
+            }
+
+            try {
+                val torrcDir = org.torproject.jni.TorService.getTorrc(context).parentFile
+                if (torrcDir != null && torrcDir.exists()) {
+                    val dataDir = java.io.File(torrcDir, "data")
+                    if (dataDir.exists()) {
+                        dataDir.listFiles()?.forEach { file ->
+                            // Keep hidden service keys, purge cached consensus, certs and lock files
+                            if (!file.name.startsWith("hs_") && file.name != "hostname") {
+                                file.deleteRecursively()
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Logger.warn(TAG, "Failed to clear Tor data directory: ${e.message}")
+            }
+        }
+
+        // NOSLOP_TOR_SINGLE_START_V1: the state is checked and STARTING claimed in one step. Checked and set
+        // separately, three callers arriving together (device log 2026-11-21, 17:29:05.901-.903) all saw IDLE,
+        // and each wrote the torrc, launched the daemon and started a bootstrap job.
+        val previousState: TorState? = synchronized(startLock) {
+            val current = _torState.value
+            if (!forceRestart && (current == TorState.READY || current == TorState.STARTING || current == TorState.PROXY_READY)) {
+                null
+            } else {
+                _torState.value = TorState.STARTING
+                current
+            }
+        }
+        if (previousState == null) {
             Logger.info(TAG, "Tor already in state ${_torState.value}. Skipping redundant start.")
             val keyChanged = privateKeyB64 != null && privateKeyB64 != currentPrivateKeyB64
             currentPrivateKeyB64 = privateKeyB64
@@ -296,23 +337,64 @@ object TorService {
             return
         }
 
-        Logger.info(TAG, "Starting embedded Tor daemon via native Intent (previous state=${_torState.value})...")
-        _torState.value = TorState.STARTING
+        Logger.info(TAG, "Starting embedded Tor daemon via native Intent (previous state=$previousState)...")
+        // A daemon being (re)started has no hidden services yet.
+        forgetRegisteredHiddenServices("daemon start")
+        daemonStartedAtMs = System.currentTimeMillis() // NOSLOP_TOR_OWN_PORTS_V1
         currentPrivateKeyB64 = privateKeyB64
         currentBurnablePrivateKeyB64 = burnablePrivateKeyB64
         
         bootstrapJob?.cancel()
 
+        appContext = context.applicationContext
         writeTorrc(context)
+
+        // Register network callback once to automatically restart Tor when network connectivity returns
+        if (!networkCallbackRegistered) {
+            try {
+                val cm = (appContext ?: context).getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        val state = _torState.value
+                        // R4: a Tor started while offline parks in PROXY_READY ("waiting for network") and
+                        // nothing promoted it later, so every mesh send was refused. Re-check bootstrap now.
+                        if (state == TorState.PROXY_READY && bootstrapJob?.isActive != true) {
+                            Logger.info(TAG, "Network became available while Tor was PROXY_READY. Re-checking bootstrap...")
+                            confirmBootstrapThenPromote()
+                            return
+                        }
+                        if ((state == TorState.FAILED || state == TorState.IDLE) && bootstrapJob?.isActive != true) {
+                            Logger.info(TAG, "Network became available while Tor was in state $state. Triggering auto-recovery...")
+                            scope.launch {
+                                delay(1000L)
+                                val curState = _torState.value
+                                val targetCtx = appContext ?: context
+                                if ((curState == TorState.FAILED || curState == TorState.IDLE) && bootstrapJob?.isActive != true) {
+                                    startTor(targetCtx, currentPrivateKeyB64, currentBurnablePrivateKeyB64, forceRestart = false)
+                                }
+                            }
+                        }
+                    }
+                }
+                cm?.registerDefaultNetworkCallback(callback)
+                networkCallback = callback
+                networkCallbackRegistered = true
+            } catch (e: Exception) {
+                Logger.warn(TAG, "Failed to register network callback: ${e.message}")
+            }
+        }
 
         // Register for status broadcasts
         try {
             val filter = android.content.IntentFilter(org.torproject.jni.TorService.ACTION_STATUS)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(torStatusReceiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                context.registerReceiver(torStatusReceiver, filter)
-            }
+            androidx.core.content.ContextCompat.registerReceiver(
+                context,
+                torStatusReceiver,
+                filter,
+                // NOSLOP_TOR_OWN_PORTS_V1: our daemon runs in this app, so its broadcasts come from our own
+                // uid. Exported, any app could send a fake OFF (Tor marked FAILED) or ON.
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
         } catch (e: Exception) {
             Logger.warn(TAG, "Failed to register torStatusReceiver: ${e.message}")
         }
@@ -347,12 +429,12 @@ object TorService {
             }
 
             if (!serviceStarted) {
-                // Nothing is coming. Fail fast instead of polling a port that
-                // cannot open; the caller's retry loop will try again later.
-                Logger.warn(TAG, "TorService could not be started at all — skipping the readiness poll")
-                _torState.value = TorState.FAILED
+                Logger.warn(TAG, "TorService could not be started while backgrounded — leaving in IDLE until app foregrounded")
+                startBlockedInBackground = true
+                _torState.value = TorState.IDLE
                 return
             }
+            startBlockedInBackground = false
 
             // Unified self-healing bootstrap loop: wait for proxy port, then wait for circuit bootstrap
             bootstrapJob = scope.launch {
@@ -367,20 +449,43 @@ object TorService {
                     // required actual proof. 30s was also too short for a cold
                     // Tor on mobile, which meant the timeout branch was being
                     // reached and then papered over.
-                    val bootstrapped = waitForBootstrap(timeoutSeconds = 120)
-                    if (bootstrapped) {
+                    val bootstrap = waitForBootstrap(timeoutSeconds = 120)
+                    if (bootstrap == BootstrapOutcome.FOREIGN_SOCKS) {
+                        refuseForeignTor("NoSlop's daemon reports no SOCKS listener on that port")
+                    } else if (bootstrap == BootstrapOutcome.COMPLETE) {
                         if (_torState.value != TorState.READY) {
                             _torState.value = TorState.READY
                             Logger.info(TAG, "Tor circuits established. Promoting state to READY.")
+                            setTorStatusMessage(null)
+
+                            // P0-3: Verify TCP control port is NOT open on loopback
+                            try {
+                                Socket().use { s ->
+                                    s.connect(InetSocketAddress(PROXY_HOST, Constants.TOR_CONTROL_PORT), 400)
+                                    Logger.error(TAG, "SECURITY ALERT: Unauthenticated TCP control port ${Constants.TOR_CONTROL_PORT} is accessible on loopback!")
+                                }
+                            } catch (_: Exception) {
+                                // Expected: TCP control port should be closed
+                            }
+
                             triggerRegistration()
                         }
                     } else {
-                        // Check if connectivity check passes as fallback
                         val (isTor, _) = checkTorConnection()
-                        if (isTor) {
+                        if (isTor && !ownDaemonConfirmed()) {
+                            // NOSLOP_TOR_OWN_PORTS_V1: a Tor routes, but nothing shows it is ours. A daemon that
+                            // cannot bind its SOCKS port exits before its control socket appears, so this is
+                            // exactly what another app's Tor on our port looks like. A later ON from our own
+                            // daemon still promotes (confirmBootstrapThenPromote).
+                            refuseForeignTor("a Tor routes there, but NoSlop's daemon never answered its control socket or reported ON")
+                        } else if (isTor) {
                             _torState.value = TorState.READY
                             Logger.info(TAG, "Tor connectivity verified. Promoting state to READY.")
+                            setTorStatusMessage(null)
                             triggerRegistration()
+                        } else if (!isNetworkAvailable(context)) {
+                            Logger.info(TAG, "No internet connection detected. Tor daemon is idle waiting for network.")
+                            setTorStatusMessage("Waiting for internet connection...")
                         } else {
                             Logger.warn(
                                 TAG,
@@ -404,23 +509,70 @@ object TorService {
 
     var skipHiddenServiceRegistration: Boolean = false
 
+    /**
+     * NOSLOP_HUB_CREATOR_HOSTING_V1 — the creator (burnable) onion is published by the linked Home HUB.
+     * Separate from [skipHiddenServiceRegistration] (the personal onion, which a linked Hub always
+     * publishes): the phone keeps publishing the creator onion until the Hub reports that it holds it,
+     * and takes it back when the Hub gives it up ([setCreatorHostedByHub]). Before this switch, linking
+     * a Hub took the creator onion off the network, because the Hub never received the creator identity.
+     */
+    @Volatile
+    var skipCreatorHiddenServiceRegistration: Boolean = false
+
+    /**
+     * NOSLOP_HUB_CREATOR_HOSTING_V1 — hands the creator onion to the Hub ([hosted] = true: withdrawn
+     * here) or takes it back ([hosted] = false: published here again with [burnablePrivateKeyB64]).
+     */
+    fun setCreatorHostedByHub(hosted: Boolean, burnablePrivateKeyB64: String?) {
+        skipCreatorHiddenServiceRegistration = hosted
+        scope.launch {
+            if (hosted) {
+                hiddenServiceMutex.withLock {
+                    val serviceId = activeBurnableServiceId
+                    if (serviceId != null) {
+                        Logger.info(TAG, "Creator onion is now published by the Home HUB; withdrawing it here.")
+                        unregisterHiddenService(serviceId)
+                        activeBurnableServiceId = null
+                    }
+                }
+            } else if (burnablePrivateKeyB64 != null) {
+                currentBurnablePrivateKeyB64 = burnablePrivateKeyB64
+                if (_torState.value == TorState.READY) {
+                    Logger.info(TAG, "Creator onion is published here again (the Home HUB no longer holds it).")
+                    triggerRegistration()
+                }
+            }
+        }
+    }
+
     private fun triggerRegistration() {
         scope.launch {
+            hiddenServiceMutex.withLock { registerWantedHiddenServices() }
+        }
+    }
+
+    /** The body of [triggerRegistration]; the caller holds [hiddenServiceMutex]. */
+    private suspend fun registerWantedHiddenServices() {
+        run {
             if (skipHiddenServiceRegistration) {
                 Logger.info(TAG, "Skipping hidden service registration (Hub connected mode). Using Tor strictly as an outbound SOCKS5 proxy.")
             } else if (currentPrivateKeyB64 != null) {
-                // FIX: Clean up any stale hidden service from a previous session or
-                // a prior registration with the wrong key (e.g. ephemeral NEW key
-                // registered before identity was loaded during onboarding).
-                if (activeMainServiceId != null) {
-                    Logger.info(TAG, "Unregistering stale hidden service $activeMainServiceId before re-registering with correct key.")
-                    unregisterHiddenService(activeMainServiceId!!)
-                    activeMainServiceId = null
-                }
-                // Small delay to ensure ControlPort is fully receptive
-                delay(3000)
-                registerHiddenService(currentPrivateKeyB64) { onionAddress ->
-                    onAddressCallback?.invoke(onionAddress)
+                // NOSLOP_SEC_F07_V1: an unreadable key gives null (and no registration), not an exception.
+                val expectedServiceId = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(currentPrivateKeyB64)?.removeSuffix(".onion")
+                if (expectedServiceId == null) {
+                    Logger.error(TAG, "The identity key can't be read; the main hidden service is not registered.")
+                } else if (activeMainServiceId != expectedServiceId) {
+                    if (activeMainServiceId != null) {
+                        Logger.info(TAG, "Unregistering stale hidden service $activeMainServiceId before re-registering with correct key.")
+                        unregisterHiddenService(activeMainServiceId!!)
+                        activeMainServiceId = null
+                    }
+                    delay(1000)
+                    registerHiddenService(currentPrivateKeyB64) { onionAddress ->
+                        onAddressCallback?.invoke(onionAddress)
+                    }
+                } else {
+                    Logger.info(TAG, "Main hidden service $activeMainServiceId is already active. Skipping re-registration.")
                 }
             } else {
                 if (activeMainServiceId != null) {
@@ -434,21 +586,61 @@ object TorService {
                 }
             }
             
-            if (currentBurnablePrivateKeyB64 != null) {
-                // FIX: Also clean up stale burnable service
-                if (activeBurnableServiceId != null) {
-                    unregisterHiddenService(activeBurnableServiceId!!)
-                    activeBurnableServiceId = null
-                }
-                // Short delay between control port commands
-                delay(1000)
-                registerHiddenService(currentBurnablePrivateKeyB64) { onionAddress ->
-                    currentBurnableOnionAddress = onionAddress
-                    onBurnableAddressCallback?.invoke(onionAddress)
+            if (skipCreatorHiddenServiceRegistration) {
+                Logger.info(TAG, "Skipping creator hidden service registration: the Home HUB publishes the creator onion.")
+            } else if (currentBurnablePrivateKeyB64 != null) {
+                val expectedBurnableId = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(currentBurnablePrivateKeyB64)?.removeSuffix(".onion")
+                if (expectedBurnableId == null) {
+                    Logger.error(TAG, "The creator key can't be read; the creator hidden service is not registered.")
+                } else if (activeBurnableServiceId != expectedBurnableId) {
+                    if (activeBurnableServiceId != null) {
+                        unregisterHiddenService(activeBurnableServiceId!!)
+                        activeBurnableServiceId = null
+                    }
+                    delay(500)
+                    registerHiddenService(currentBurnablePrivateKeyB64) { onionAddress ->
+                        currentBurnableOnionAddress = onionAddress
+                        onBurnableAddressCallback?.invoke(onionAddress)
+                    }
+                } else {
+                    Logger.info(TAG, "Burnable hidden service $activeBurnableServiceId is already active. Skipping re-registration.")
                 }
             }
         }
     }
+
+    /**
+     * R5: asks Tor to fetch the current descriptor of [onionAddress] from the hidden-service directories
+     * (control command HSFETCH). Tor answers at once and fetches in the background; the next connection
+     * uses the fresh introduction points. Only while READY; failures are logged, never thrown.
+     */
+    fun refreshOnionDescriptor(onionAddress: String) {
+        if (_torState.value != TorState.READY) return
+        val serviceId = onionAddress.removeSuffix(".onion").lowercase()
+        if (!ONION_V3_SERVICE_ID.matches(serviceId)) return
+        scope.launch {
+            try {
+                val channel = TorControlChannel.open(connectTimeoutMs = 1000, readTimeoutMs = 3000) ?: run {
+                    Logger.debug(TAG, "HSFETCH skipped: control channel unavailable")
+                    return@launch
+                }
+                channel.use { ch ->
+                    ch.send("HSFETCH $serviceId")
+                    val reply = ch.readLine()
+                    if (reply != null && reply.startsWith("250")) {
+                        Logger.info(TAG, "HSFETCH requested for ${serviceId.take(6)}...${serviceId.takeLast(4)}.onion")
+                    } else {
+                        Logger.warn(TAG, "HSFETCH for ${serviceId.take(6)}... was refused: $reply")
+                    }
+                }
+            } catch (e: Exception) {
+                Logger.warn(TAG, "HSFETCH failed: ${e.message}")
+            }
+        }
+    }
+
+    /** A v3 onion service id: 56 base32 characters. */
+    private val ONION_V3_SERVICE_ID = Regex("^[a-z2-7]{56}$")
 
     /**
      * Unregisters the currently active hidden services.
@@ -457,14 +649,27 @@ object TorService {
      */
     fun unregisterHiddenServices() {
         scope.launch {
-            if (activeMainServiceId != null) {
-                unregisterHiddenService(activeMainServiceId!!)
-                activeMainServiceId = null
+            hiddenServiceMutex.withLock {
+                if (activeMainServiceId != null) {
+                    unregisterHiddenService(activeMainServiceId!!)
+                    activeMainServiceId = null
+                }
+                // NOSLOP_HUB_CREATOR_HOSTING_V1: the creator onion stays until the Hub holds it.
+                if (skipCreatorHiddenServiceRegistration && activeBurnableServiceId != null) {
+                    unregisterHiddenService(activeBurnableServiceId!!)
+                    activeBurnableServiceId = null
+                }
             }
-            if (activeBurnableServiceId != null) {
-                unregisterHiddenService(activeBurnableServiceId!!)
-                activeBurnableServiceId = null
-            }
+        }
+    }
+
+    suspend fun unregisterBurnableHiddenService() = hiddenServiceMutex.withLock {
+        val serviceId = activeBurnableServiceId
+        if (serviceId != null) {
+            unregisterHiddenService(serviceId)
+            activeBurnableServiceId = null
+            currentBurnablePrivateKeyB64 = null
+            currentBurnableOnionAddress = null
         }
     }
 
@@ -520,15 +725,9 @@ object TorService {
             // Ensure parent directory exists
             torrcFile.parentFile?.mkdirs()
 
-            val content = buildString {
-                append("SocksPort $SOCKS_PORT\n")
-                append(TorControlChannel.torrcLines())
-                // Left at 0 deliberately: tor-android's own control connection
-                // authenticates with empty credentials, and enabling cookie auth
-                // globally would break it. Access control is the socket's file
-                // permissions, not a cookie.
-                append("CookieAuthentication 0\n")
-            }
+            // Content (incl. HTTPTunnelPort 0) lives in TorControlChannel.buildTorrc
+            // so it can be unit-tested.
+            val content = TorControlChannel.buildTorrc(SOCKS_PORT, TorControlChannel.torrcLines())
             java.io.FileWriter(torrcFile).use { it.write(content) }
             Logger.info(TAG, "Custom torrc written to ${torrcFile.absolutePath}")
         } catch (e: Exception) {
@@ -556,10 +755,14 @@ object TorService {
      * Falls back to a real end-to-end routing check, which is also proof.
      */
     private fun confirmBootstrapThenPromote() {
-        if (bootstrapConfirmJob?.isActive == true) return
+        if (bootstrapConfirmJob?.isActive == true || bootstrapJob?.isActive == true) return
         bootstrapConfirmJob = scope.launch {
-            val bootstrapped = waitForBootstrap(timeoutSeconds = 120)
-            if (bootstrapped) {
+            val bootstrap = waitForBootstrap(timeoutSeconds = 120)
+            if (bootstrap == BootstrapOutcome.FOREIGN_SOCKS) {
+                refuseForeignTor("NoSlop's daemon reports no SOCKS listener on that port")
+                return@launch
+            }
+            if (bootstrap == BootstrapOutcome.COMPLETE) {
                 if (_torState.value != TorState.READY) {
                     _torState.value = TorState.READY
                     Logger.info(TAG, "Tor bootstrap confirmed. Promoting state to READY.")
@@ -569,7 +772,9 @@ object TorService {
                 return@launch
             }
             val (isTor, _) = checkTorConnection()
-            if (isTor) {
+            if (isTor && !ownDaemonConfirmed()) {
+                refuseForeignTor("a Tor routes there, but NoSlop's daemon never answered its control socket or reported ON")
+            } else if (isTor) {
                 _torState.value = TorState.READY
                 Logger.info(TAG, "Tor routing verified end-to-end. Promoting state to READY.")
                 setTorStatusMessage(null)
@@ -586,6 +791,29 @@ object TorService {
     }
 
     /**
+     * Diagnostic for NOSLOP_HTTPTUNNEL_OFF_V1: log which proxy listeners tor
+     * actually opened, so a device log confirms the HTTP tunnel is off (expect
+     * `250-net/listeners/httptunnel=` with an empty value). Best-effort only.
+     */
+    private fun logProxyListeners(ch: TorControlChannel.Channel): List<String> {
+        // NOSLOP_TOR_OWN_PORTS_V1: the socks reply is returned so the caller can check the port is ours.
+        var socksReply: List<String> = emptyList()
+        try {
+            for (key in listOf("net/listeners/socks", "net/listeners/httptunnel")) {
+                ch.send("GETINFO $key")
+                // Reply is "250-key=value" then "250 OK"; bounded, and skips the unread tail of the
+                // bootstrap-phase reply that used to shift every answer by one (TorPortOwnership.readGetInfoReply).
+                val parts = TorPortOwnership.readGetInfoReply(key) { ch.readLine() }
+                Logger.info(TAG, "Tor listeners", parts.joinToString(" | "))
+                if (key == "net/listeners/socks") socksReply = parts
+            }
+        } catch (e: Exception) {
+            Logger.debug(TAG, "Listener diagnostics failed: ${e.message}")
+        }
+        return socksReply
+    }
+
+    /**
      * Poll the Tor ControlPort until Tor reports 100% bootstrap progress.
      *
      * --- NOSLOP_BOOTSTRAP_TRUTH_V1 ---
@@ -596,7 +824,7 @@ object TorService {
      * the captured logs for exactly that reason: the real check was never
      * allowed to run. It asks now.
      */
-    private suspend fun waitForBootstrap(timeoutSeconds: Int = 120): Boolean =
+    private suspend fun waitForBootstrap(timeoutSeconds: Int = 120): BootstrapOutcome =
         withContext(Dispatchers.IO) {
             var lastLogged: String? = null
             for (attempt in 1..timeoutSeconds) {
@@ -617,7 +845,17 @@ object TorService {
                                 }
                                 if (line.contains("PROGRESS=100")) {
                                     Logger.info(TAG, "Tor bootstrap reached 100%: $line")
-                                    return@withContext true
+                                    val socksReply = logProxyListeners(ch)
+                                    // NOSLOP_TOR_OWN_PORTS_V1
+                                    when (TorPortOwnership.socksListenerOwnership(socksReply, SOCKS_PORT)) {
+                                        TorPortOwnership.Ownership.OURS ->
+                                            Logger.info(TAG, "Tor SOCKS listener $PROXY_HOST:$SOCKS_PORT is NoSlop's own daemon")
+                                        TorPortOwnership.Ownership.NOT_OURS ->
+                                            return@withContext BootstrapOutcome.FOREIGN_SOCKS
+                                        TorPortOwnership.Ownership.UNKNOWN ->
+                                            Logger.warn(TAG, "Could not read NoSlop's daemon's SOCKS listeners; ownership of port $SOCKS_PORT not confirmed")
+                                    }
+                                    return@withContext BootstrapOutcome.COMPLETE
                                 }
                             }
                         }
@@ -643,7 +881,7 @@ object TorService {
                         "Control interface never answered in ${attempt}s — abandoning bootstrap polling",
                         "falling back to an end-to-end routing check"
                     )
-                    return@withContext false
+                    return@withContext BootstrapOutcome.INCOMPLETE
                 }
 
                 delay(1000)
@@ -653,11 +891,11 @@ object TorService {
                 "Tor did not reach 100% bootstrap within ${timeoutSeconds}s. " +
                     "Last phase: ${lastBootstrapPhase ?: "control interface never answered"}"
             )
-            false
+            BootstrapOutcome.INCOMPLETE
         }
 
     /**
-     * Wait for the ControlPort (9051) to be ready.
+     * Wait for the Tor control channel to be ready.
      */
     private suspend fun waitForControlPort(timeoutSeconds: Int = 10): Boolean =
         withContext(Dispatchers.IO) {
@@ -680,6 +918,9 @@ object TorService {
      */
     suspend fun waitForProxy(timeoutSeconds: Int = 60): Boolean = // FIX: Change signature default to 60
         withContext(Dispatchers.IO) {
+            if (_torState.value == TorState.READY || _torState.value == TorState.PROXY_READY) {
+                return@withContext true
+            }
             Logger.info(TAG, "Polling $PROXY_HOST:$SOCKS_PORT for Tor proxy readiness...")
             for (attempt in 1..timeoutSeconds) {
                 try {
@@ -708,8 +949,8 @@ object TorService {
                 val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(PROXY_HOST, SOCKS_PORT))
                 val client = OkHttpClient.Builder()
                     .proxy(proxy)
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .readTimeout(10, TimeUnit.SECONDS)
+                    .connectTimeout(18, TimeUnit.SECONDS)
+                    .readTimeout(18, TimeUnit.SECONDS)
                     .build()
                 val request = Request.Builder()
                     .url("https://check.torproject.org/api/ip")
@@ -720,6 +961,9 @@ object TorService {
                     val isTor = body.contains("IsTor\":true") || body.contains("IsTor\": true") || body.contains("Congratulations")
                     val detail = if (isTor) "Routed securely via Tor!" else "Proxy responded but not Tor-routed"
                     Logger.info(TAG, "Tor API check complete — isTor=$isTor")
+                    if (isTor) {
+                        setTorStatusMessage(null)
+                    }
                     Pair(isTor, detail)
                 }
             } catch (e: Exception) {
@@ -731,24 +975,21 @@ object TorService {
                     client.newCall(request).execute().use { response ->
                         val isTor = response.isSuccessful
                         Logger.info(TAG, "Tor fallback check (ipify) complete — isTor=$isTor")
+                        if (isTor) {
+                            setTorStatusMessage(null)
+                        }
                         Pair(isTor, if (isTor) "Routed securely via Tor!" else "Proxy check failed")
                     }
                 } catch (e2: Exception) {
                     Logger.warn(TAG, "Tor check fallback failed (${e2.message}).")
-                    // --- NOSLOP_TOR_HEALTH_V1 ---
-                    // Both probes failed, which means the daemon reports circuits
-                    // but nothing they carry is arriving. Every feed, API and mesh
-                    // peer is about to fail the same way. Previously this went only
-                    // to the log and the user was left watching "Preparing your
-                    // feed..." with no idea why — say it instead.
-                    setTorStatusMessage(
-                        "Tor is connected but no traffic is getting through. " +
-                            "Check the device's internet connection."
-                    )
                     Pair(false, "Tor connectivity check failed: ${e2.message}")
                 }
             }
         }
+    /** NOSLOP_SEC_F07_V1: a control-port reply line with any `PrivateKey=` value removed, for logs. */
+    internal fun redactControlReply(line: String): String =
+        if (line.contains("PrivateKey=")) line.substringBefore("PrivateKey=") + "PrivateKey=<redacted>" else line
+
     /**
      * Register a persistent or ephemeral Tor v3 hidden service for this node's mesh listener.
      *
@@ -786,8 +1027,11 @@ object TorService {
 
                 // Build and send ADD_ONION command as raw text
                 // Syntax: ADD_ONION KeyType:KeyBlob [Flags=Detach] Port=VirtPort[,Target]
-                val cmd = "ADD_ONION $keyParam Flags=Detach Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}"
-                Logger.info(TAG, "Executing raw HS registration: ADD_ONION *** Flags=Detach Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}")
+                // NOSLOP_SEC_F07_V1: for a NEW key Tor is told not to send the private key back
+                // (DiscardPK); the reply is logged below and the app never uses that key.
+                val flags = if (keyParam.startsWith("NEW:")) "Detach,DiscardPK" else "Detach"
+                val cmd = "ADD_ONION $keyParam Flags=$flags Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}"
+                Logger.info(TAG, "Executing raw HS registration: ADD_ONION *** Flags=$flags Port=${Constants.MESH_PORT},127.0.0.1:${Constants.MESH_LISTEN_PORT}")
                 writer.print("$cmd\r\n")
                 writer.flush()
 
@@ -796,12 +1040,12 @@ object TorService {
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     responseLines.add(line!!)
-                    Logger.debug(TAG, "ADD_ONION response line: $line")
+                    Logger.debug(TAG, "ADD_ONION response line: ${redactControlReply(line!!)}")
                     // Stop on final success (250 OK) or any error (5xx)
                     if (line!!.startsWith("250 ") || line!!.startsWith("5")) break
                 }
 
-                Logger.info(TAG, "ADD_ONION full response: $responseLines")
+                Logger.info(TAG, "ADD_ONION full response: ${responseLines.map(::redactControlReply)}")
 
                 // Extract ServiceID from response lines like "250-ServiceID=xxxxx"
                 val serviceId = responseLines
@@ -821,15 +1065,20 @@ object TorService {
                     onAddressReady(onionAddress)
                 } else if (responseLines.any { it.contains("550 Onion address collision") }) {
                     Logger.info(TAG, "Onion address collision: Hidden service already active.")
-                    // If we have a private key, we can derive the address to trigger the UI callback
-                    if (privateKeyB64 != null) {
-                        val pubBytes = android.util.Base64.decode(privateKeyB64, android.util.Base64.DEFAULT)
-                        val derived = com.noslop.app.crypto.CryptoService.deriveOnionAddress(pubBytes)
+                    // NOSLOP_SEC_F07_V1: the address comes from the key's PUBLIC half, or not at all.
+                    val derived = com.noslop.app.crypto.CryptoService.onionAddressForPrivateKey(privateKeyB64)
+                    if (privateKeyB64 != null && derived != null) {
+                        val serviceId = derived.removeSuffix(".onion")
+                        if (privateKeyB64 == currentPrivateKeyB64) {
+                            activeMainServiceId = serviceId
+                        } else {
+                            activeBurnableServiceId = serviceId
+                        }
                         Logger.info(TAG, "Derived onion from persistent key: $derived")
                         onAddressReady(derived)
                     }
                 } else {
-                    Logger.error(TAG, "ADD_ONION response missing ServiceID. Raw response: $responseLines")
+                    Logger.error(TAG, "ADD_ONION response missing ServiceID. Raw response: ${responseLines.map(::redactControlReply)}")
                 }
 
                 channel.close()

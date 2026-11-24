@@ -5,19 +5,20 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.noslop.app.data.FeedItem
 import com.noslop.app.debug.Logger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 
 /**
- * Reddit JSON API client — NO authentication required.
- * Works immediately out of the box.
- * Extracts richer media (HLS video, full image previews) than RSS.
+ * Reddit client, no authentication required. Reddit refuses its JSON listings on direct and Tor
+ * connections, so listings and searches are read from the same address's RSS. RSS gives posts, links,
+ * images and thumbnails but no video stream. The JSON listings, with their HLS video and full image
+ * previews, are used only through a configured proxy.
  */
 object RedditApiClient {
 
     private const val TAG = "REDDIT_API"
-    private val PROXY_URL = com.noslop.app.BuildConfig.PROXY_URL
-    private val PROXY_SECRET = com.noslop.app.BuildConfig.PROXY_SECRET
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
 
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
@@ -66,92 +67,199 @@ object RedditApiClient {
         return items.take(25)
     }
 
-    private fun applyProxyAuthHeaders(builder: Request.Builder, payloadStr: String) {
-        val timestamp = (System.currentTimeMillis() / 1000).toString()
-        val signatureInput = "$timestamp:$payloadStr"
-        val hmacSig = try {
-            val sha256HMAC = javax.crypto.Mac.getInstance("HmacSHA256")
-            val secretKey = javax.crypto.spec.SecretKeySpec(PROXY_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256")
-            sha256HMAC.init(secretKey)
-            val hash = sha256HMAC.doFinal(signatureInput.toByteArray(Charsets.UTF_8))
-            hash.joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) { "" }
+    private fun fetchAndParse(url: String, sourceId: String): List<FeedItem> =
+        fetchListing(url, sourceId)?.items ?: emptyList()
 
-        // NOSLOP_PROXY_SECRET_V1 — sending the HMAC key in cleartext beside the
-        // signature made the signature pointless. Kept behind a flag only so the
-        // client and the Worker can be rolled forward independently; set
-        // NOSLOP_PROXY_LEGACY_SECRET=false once the Worker verifies the HMAC.
-        if (com.noslop.app.BuildConfig.PROXY_SEND_LEGACY_SECRET) {
-            builder.header("X-Proxy-Secret", PROXY_SECRET)
-        }
-        builder.header("X-Proxy-Timestamp", timestamp)
-        builder.header("X-Proxy-Signature", hmacSig)
+    /**
+     * E5s: one page of a user search. [after] is the listing cursor the previous page returned (null for
+     * the first page); the result's [SearchPage.after] fetches the next page and is null at the end of
+     * the results. Newest first unless [newestFirst] is false, with no date limit. Returns null when the
+     * request failed, so the caller asks for the same page again instead of taking a dropped connection
+     * for the end of the results.
+     */
+    suspend fun searchRedditPage(
+        query: String,
+        after: String?,
+        requiredMediaType: String? = null,
+        newestFirst: Boolean = true,
+        sourceId: String = "api-reddit-hot",
+        limit: Int = 100
+    ): SearchPage? {
+        // withContext, although the request below blocks: a cancelled page then ends here, before the
+        // caller moves its cursor past a page it never received.
+        val page = withContext(Dispatchers.IO) {
+            fetchListing(searchPageUrl(query, after, newestFirst, limit), sourceId)
+        } ?: return null
+        return page.copy(items = filterByMediaType(page.items, requiredMediaType))
     }
 
-    private fun fetchAndParse(url: String, sourceId: String): List<FeedItem> {
-        return try {
-            val proxiedUrl = url.replace("https://www.reddit.com", "$PROXY_URL/reddit")
-            val reqBuilder = Request.Builder()
-                .url(proxiedUrl)
-                .header("User-Agent", "android:com.noslop.app:v0.3.7 (by /u/NoSlopApp)")
-            
-            applyProxyAuthHeaders(reqBuilder, proxiedUrl)
-            val request = reqBuilder.build()
+    /** E5s: one page of results and the cursor of the next page (null at the end). */
+    data class SearchPage(val items: List<FeedItem>, val after: String?)
 
-            var response: okhttp3.Response? = null
-            try {
-                response = client.newCall(request).execute()
-            } catch (e: Exception) {
-                Logger.warn(TAG, "Reddit proxy request threw exception: ${e.message}")
-            }
+    /** E5s: the URL of one page of a search for [query]. */
+    internal fun searchPageUrl(query: String, after: String?, newestFirst: Boolean, limit: Int = 100): String {
+        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+        val sort = if (newestFirst) "new" else "relevance"
+        val afterParam = if (after.isNullOrBlank()) "" else "&after=" + java.net.URLEncoder.encode(after, "UTF-8")
+        return "https://www.reddit.com/search.json?q=$encodedQuery&sort=$sort&limit=$limit&raw_json=1$afterParam"
+    }
 
-            if (response == null || !response.isSuccessful || response.code == 403 || response.code == 429) {
-                response?.close()
-                val directReq = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .build()
-                try {
-                    response = client.newCall(directReq).execute()
-                } catch (e: Exception) {
-                    Logger.warn(TAG, "Reddit direct request failed: ${e.message}")
-                    return emptyList()
-                }
-            }
-
-            val body = response.use { res ->
-                if (!res.isSuccessful) {
-                    Logger.warn(TAG, "Reddit API returned ${res.code} for $url")
-                    return emptyList()
-                }
-                res.body?.string()
-            } ?: return emptyList()
-
-            val rootEl = try {
-                com.google.gson.JsonParser.parseString(body)
-            } catch (_: Exception) { null }
-
-            val root = if (rootEl != null && rootEl.isJsonObject) rootEl.asJsonObject else return emptyList()
-            val children = root.getAsJsonObject("data")
-                ?.getAsJsonArray("children") ?: return emptyList()
-
-            val items = mutableListOf<FeedItem>()
-            for (child in children) {
-                try {
-                    val data = child.asJsonObject.getAsJsonObject("data") ?: continue
-                    val item = parsePost(data, sourceId)
-                    if (item != null) items.add(item)
-                } catch (e: Exception) {
-                    Logger.debug(TAG, "Skipping malformed Reddit post: ${e.message}")
-                }
-            }
-
-            Logger.info(TAG, "Reddit: fetched ${items.size} items from $url")
-            items
-        } catch (e: Exception) {
-            Logger.error(TAG, "Reddit API request failed", e.message)
-            emptyList()
+    /** E5s: the media-type rule of [searchReddit], for one page. */
+    internal fun filterByMediaType(items: List<FeedItem>, requiredMediaType: String?): List<FeedItem> {
+        if (requiredMediaType == null) return items
+        return items.filter {
+            if (requiredMediaType == "article") it.mediaType == null || it.mediaType == "article"
+            else it.mediaType == requiredMediaType
         }
+    }
+
+    /**
+     * E5s: the URL without its query string, for the log. Search URLs carry the search terms, and the
+     * log is shared in bug reports.
+     */
+    private fun loggableUrl(url: String): String = url.substringBefore('?')
+
+    /**
+     * The posts of one listing and its next-page cursor, or null when the request failed. [url] is the
+     * JSON address of the listing: fetched as it is through a configured proxy, and otherwise from RSS.
+     */
+    private fun fetchListing(url: String, sourceId: String): SearchPage? {
+        return try {
+            (if (ProxyAuth.isConfigured) fetchThroughProxy(url, sourceId) else null) ?: fetchRss(url, sourceId)
+        } catch (e: Exception) {
+            Logger.warn(TAG, "Reddit request failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun fetchThroughProxy(url: String, sourceId: String): SearchPage? {
+        val proxiedUrl = url.replace("https://www.reddit.com", "${ProxyAuth.PROXY_URL}/reddit")
+        val reqBuilder = Request.Builder()
+            .url(proxiedUrl)
+            .header("User-Agent", "android:${com.noslop.app.BuildConfig.APPLICATION_ID}:${com.noslop.app.BuildConfig.VERSION_NAME} (by /u/NoSlopApp)")
+        ProxyAuth.applyProxyAuthHeaders(reqBuilder, proxiedUrl)
+        return try {
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                if (!res.isSuccessful) return null
+                val page = parseListing(res.body?.string() ?: return null, sourceId) ?: return null
+                Logger.info(TAG, "Reddit: fetched ${page.items.size} items from ${loggableUrl(url)} through the proxy")
+                page
+            }
+        } catch (e: Exception) {
+            Logger.warn(TAG, "Reddit proxy request threw exception: ${e.message}")
+            null
+        }
+    }
+
+    private fun fetchRss(url: String, sourceId: String): SearchPage? {
+        val rssUrl = rssUrlOf(url)
+        val request = Request.Builder()
+            .url(rssUrl)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .build()
+        val body = client.newCall(request).execute().use { res ->
+            if (!res.isSuccessful) {
+                Logger.warn(TAG, "Reddit RSS returned ${res.code} for ${loggableUrl(rssUrl)}")
+                return null
+            }
+            res.body?.string()
+        } ?: return null
+        val requestedAfter = Regex("[?&]after=([^&]+)").find(url)?.groupValues?.get(1)
+        val page = parseRssListing(body, sourceId, requestedAfter) ?: return null
+        Logger.info(TAG, "Reddit: fetched ${page.items.size} items from ${loggableUrl(rssUrl)}")
+        return page
+    }
+
+    /** The RSS address of a JSON listing address. */
+    internal fun rssUrlOf(jsonUrl: String): String =
+        jsonUrl.replaceFirst(".json?", ".rss?").replace("&raw_json=1", "")
+
+    /**
+     * The posts of one RSS listing, or null when it is not a feed. The next-page cursor is the last
+     * post's id; [requestedAfter] is the cursor this page was asked with, so a page that does not move
+     * on ends the listing. Reddit's feed is machine-written Atom, read here without an XML parser.
+     */
+    internal fun parseRssListing(body: String, sourceId: String, requestedAfter: String? = null): SearchPage? {
+        if (!body.contains("<feed")) return null
+        val entries = Regex("<entry>(.*?)</entry>", RegexOption.DOT_MATCHES_ALL).findAll(body).map { it.groupValues[1] }.toList()
+        val items = entries.mapNotNull { entry ->
+            try {
+                parseRssEntry(entry, sourceId)
+            } catch (e: Exception) {
+                Logger.debug(TAG, "Skipping malformed Reddit entry: ${e.message}")
+                null
+            }
+        }
+        val lastId = entries.lastOrNull()?.let { rssText(it, "id") }
+        return SearchPage(items, lastId?.takeIf { it != requestedAfter })
+    }
+
+    private fun rssText(entry: String, tag: String): String? =
+        Regex("<$tag(?:\\s[^>]*)?>(.*?)</$tag>", RegexOption.DOT_MATCHES_ALL).find(entry)
+            ?.groupValues?.get(1)?.let { unescapeXml(it).trim() }
+
+    private fun rssAttribute(entry: String, element: String, attribute: String): String? =
+        Regex("<$element\\b[^>]*\\b$attribute=\"([^\"]+)\"").find(entry)?.groupValues?.get(1)?.let { unescapeXml(it) }
+
+    private fun unescapeXml(text: String): String =
+        Regex("&#(\\d+);").replace(text) { it.groupValues[1].toInt().toChar().toString() }
+            .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+
+    private fun parseRssEntry(entry: String, sourceId: String): FeedItem? {
+        val id = rssText(entry, "id")?.takeIf { it.startsWith("t3_") } ?: return null
+        val title = rssText(entry, "title")?.takeIf { it.isNotBlank() } ?: return null
+        val permalink = rssAttribute(entry, "link", "href") ?: return null
+        val author = rssText(entry, "name")?.removePrefix("/u/")
+        val content = rssText(entry, "content") ?: ""
+        val linked = Regex("<a href=\"([^\"]+)\">\\s*\\[link\\]").find(content)?.groupValues?.get(1)?.let { unescapeXml(it) }
+        val selftext = Regex("<div class=\"md\">(.*?)</div>", RegexOption.DOT_MATCHES_ALL).find(content)
+            ?.groupValues?.get(1)?.let { stripHtml(it).take(300) }
+        val thumbnail = rssAttribute(entry, "media:thumbnail", "url")
+
+        val lowerLink = (linked ?: "").substringBefore('?').lowercase()
+        val isImage = lowerLink.endsWith(".jpg") || lowerLink.endsWith(".jpeg") || lowerLink.endsWith(".png") ||
+            lowerLink.endsWith(".gif") || lowerLink.endsWith(".webp") || lowerLink.contains("i.redd.it")
+        val isRedditPage = lowerLink.contains("reddit.com") || lowerLink.contains("v.redd.it")
+
+        return FeedItem(
+            id = "reddit_$id",
+            sourceId = sourceId,
+            title = title,
+            url = if (linked.isNullOrBlank() || isRedditPage) permalink else linked,
+            author = "u/$author",
+            // NOSLOP_FEED_TYPES_V1 — no "r/sub · by u/author" stand-in: the reader shows the linked
+            // page's description for a post with no text of its own.
+            excerpt = selftext?.takeIf { it.isNotBlank() } ?: "",
+            thumbnailUrl = thumbnail ?: if (isImage) linked else null,
+            publishedAt = com.noslop.app.feeds.FeedParser.parseDate(rssText(entry, "published") ?: rssText(entry, "updated")),
+            mediaUrl = if (isImage) linked else null,
+            mediaType = if (isImage) "image" else null,
+            apiSource = "reddit"
+        )
+    }
+
+    /** E5s: the posts in one listing response and its `after` cursor; null when it is not a listing. */
+    internal fun parseListing(body: String, sourceId: String): SearchPage? {
+        val rootEl = try {
+            com.google.gson.JsonParser.parseString(body)
+        } catch (_: Exception) { null }
+
+        val root = if (rootEl != null && rootEl.isJsonObject) rootEl.asJsonObject else return null
+        val data = root.get("data")?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val children = data.get("children")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+
+        val items = mutableListOf<FeedItem>()
+        for (child in children) {
+            try {
+                val postData = child.asJsonObject.getAsJsonObject("data") ?: continue
+                val item = parsePost(postData, sourceId)
+                if (item != null) items.add(item)
+            } catch (e: Exception) {
+                Logger.debug(TAG, "Skipping malformed Reddit post: ${e.message}")
+            }
+        }
+        val after = data.get("after")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+        return SearchPage(items, after)
     }
 
     private fun parsePost(data: JsonObject, sourceId: String): FeedItem? {
@@ -229,8 +337,8 @@ object RedditApiClient {
             thumbnailUrl = previewUrl
         }
 
-        val subreddit = data.get("subreddit")?.asString ?: ""
-        val excerpt = if (!selftext.isNullOrBlank()) selftext else "r/$subreddit · by u/$author"
+        // NOSLOP_FEED_TYPES_V1 — as for RSS: the post's own text, or nothing.
+        val excerpt = if (!selftext.isNullOrBlank()) selftext else ""
 
         return FeedItem(
             id = "reddit_$name",

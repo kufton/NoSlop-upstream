@@ -68,7 +68,7 @@ object Logger {
             "[$timestamp] [${level.name}] [$module] $message${details?.let { " | $it" } ?: ""}"
     }
 
-    private const val MAX_ENTRIES = 500
+    private const val MAX_ENTRIES = 2000
 
     /** Rotate at 4MB; one previous generation is kept, so worst case on disk is ~8MB. */
     private const val MAX_FILE_BYTES = 4L * 1024 * 1024
@@ -103,6 +103,12 @@ object Logger {
     /** 64-character hex — SHA-256 digests, packet IDs derived from them. */
     private val hexDigestRegex = Regex("""\b[0-9a-f]{64}\b""", RegexOption.IGNORE_CASE)
 
+    /** C19: Full URLs with paths/query strings — stripped to origin only. */
+    private val urlRegex = Regex("""(https?://[^/?#\s]+)(?:/[^\s"'\)<>]*)?""")
+
+    /** C19: 11-character YouTube video identifiers. */
+    private val ytIdRegex = Regex("""(?<=[?&]v=|youtu\.be/|/embed/|/v/|\byt_)([A-Za-z0-9_-]{11})\b""")
+
     private fun scrub(text: String?): String? {
         if (text == null) return null
         if (BuildConfig.SHOW_SENSITIVE_LOGS) return text
@@ -118,7 +124,39 @@ object Logger {
         out = hexDigestRegex.replace(out) { m ->
             m.value.take(12) + "…"
         }
+        // C19: Mask YouTube 11-char video IDs
+        out = ytIdRegex.replace(out) { m ->
+            val id = m.value
+            id.take(3) + "…" + id.takeLast(3)
+        }
+        // C19: Reduce URLs to scheme://host/… to purge browsing history and query parameters
+        out = urlRegex.replace(out) { m ->
+            val origin = m.groupValues[1]
+            "$origin/…"
+        }
         return out
+    }
+
+    // --- Redaction of user-chosen values (D11 / C19, round E1) ---------------
+
+    /** Per-process salt: redacted values can be matched within one run, never across runs. */
+    private val redactSalt: ByteArray = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+
+    /**
+     * A search term, video id or other user-chosen value for a log line. Builds with
+     * SHOW_SENSITIVE_LOGS (all debug builds) log it as is; release builds log a salted 8-hex tag and
+     * the length, e.g. `#3fa94c1e(len 9)`, so lines about the same value can still be matched.
+     */
+    fun redact(value: String?): String = redactWith(value, BuildConfig.SHOW_SENSITIVE_LOGS)
+
+    internal fun redactWith(value: String?, showSensitive: Boolean): String {
+        if (value == null) return "null"
+        if (showSensitive) return value
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update(redactSalt)
+        val digest = md.digest(value.toByteArray(Charsets.UTF_8))
+        val tag = digest.take(4).joinToString("") { "%02x".format(it) }
+        return "#$tag(len ${value.length})"
     }
 
     // --- File writing -------------------------------------------------------
@@ -136,7 +174,24 @@ object Logger {
 
     fun initialize(context: Context) {
         logFile = File(context.filesDir, "noslop-debug.log")
+        pruneOldLogs()
         info("LOGGER", "Logging initialised", "path=${logFile?.absolutePath} | minLevel=$minLevel")
+    }
+
+    /** C19: Auto-delete logs older than 72 hours. */
+    private fun pruneOldLogs() {
+        val file = logFile ?: return
+        try {
+            val maxAgeMs = 72L * 3600_000L
+            val now = System.currentTimeMillis()
+            if (file.exists() && (now - file.lastModified() > maxAgeMs)) {
+                file.delete()
+                val prev = File(file.parentFile, file.name + ".1")
+                if (prev.exists()) prev.delete()
+            }
+        } catch (e: Exception) {
+            Log.w("NoSlop/LOGGER", "Pruning old logs failed: ${e.message}")
+        }
     }
 
     fun getLogFilePath(): String = logFile?.absolutePath ?: "Not initialised"
@@ -203,7 +258,56 @@ object Logger {
 
     fun getLogs(): List<LogEntry> = ringBuffer.toList()
 
-    fun getRecentLogs(n: Int): List<String> = ringBuffer.toList().takeLast(n).map { it.toString() }
+    fun getFilteredLogsText(levelFilter: Level? = null): String {
+        val file = logFile
+        val allLines = mutableListOf<String>()
+        if (file != null && file.exists()) {
+            try {
+                val prev = File(file.parentFile, file.name + ".1")
+                if (prev.exists()) {
+                    allLines.addAll(prev.readLines())
+                }
+                allLines.addAll(file.readLines())
+            } catch (e: Exception) {
+                Log.w("NoSlop/LOGGER", "Reading the log file failed; showing the in-memory log: ${e.message}")
+            }
+        }
+        if (allLines.isEmpty()) {
+            allLines.addAll(ringBuffer.map { it.toString() })
+        }
+
+        val filtered = if (levelFilter == null) {
+            allLines
+        } else {
+            val tag = "[${levelFilter.name}]"
+            allLines.filter { it.contains(tag) }
+        }
+
+        val text = filtered.joinToString("\n")
+        return if (text.length > 850_000) {
+            text.takeLast(850_000).substringAfter('\n', "")
+        } else {
+            text
+        }
+    }
+
+    fun getAllLogsText(): String {
+        val file = logFile
+        if (file != null && file.exists()) {
+            return try {
+                val sb = StringBuilder()
+                val prev = File(file.parentFile, file.name + ".1")
+                if (prev.exists()) {
+                    sb.append(prev.readText())
+                }
+                sb.append(file.readText())
+                sb.toString().ifBlank { ringBuffer.joinToString("\n") { it.toString() } }
+            } catch (e: Exception) {
+                ringBuffer.joinToString("\n") { it.toString() }
+            }
+        }
+        return ringBuffer.joinToString("\n") { it.toString() }
+    }
 
     fun clearLog() {
         ringBuffer.clear()

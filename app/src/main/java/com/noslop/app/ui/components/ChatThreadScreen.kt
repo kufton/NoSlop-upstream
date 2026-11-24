@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -46,6 +48,7 @@ import com.noslop.app.debug.Logger
 import com.noslop.app.mesh.MediaCaptureManager
 import com.noslop.app.mesh.MediaMetadata
 import com.noslop.app.ui.NoSlopViewModel
+import com.noslop.app.ui.compressImageFile
 import com.noslop.app.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.*
@@ -146,7 +149,7 @@ fun ChatThreadScreen(
             val tempDir = context.externalCacheDir ?: context.cacheDir
             val compressedFile = java.io.File(tempDir, "compressed_${file.name}")
             val quality = viewModel.mediaSettings.value.videoQuality
-                                com.noslop.app.media.VideoCompressor.compressVideo(context, android.net.Uri.fromFile(file), compressedFile, quality).collect { state ->
+            com.noslop.app.media.VideoCompressor.compressVideo(context, android.net.Uri.fromFile(file), compressedFile, quality).collect { state ->
                 when(state) {
                     is com.noslop.app.media.VideoCompressor.CompressState.Progress -> {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
@@ -170,42 +173,13 @@ fun ChatThreadScreen(
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                 compressionProgress = 0
             }
-            try {
-                val bitmap = com.noslop.app.ui.ExifUtils.decodeOriented(file)
-                if (bitmap != null) {
-                    val quality = viewModel.mediaSettings.value.videoQuality
-                                                val imageQuality = viewModel.mediaSettings.value.imageQuality
-                                                val maxDim = when(imageQuality) { "low" -> 640; "medium" -> 960; else -> 1280 }
-                                                val compressQuality = when(imageQuality) { "low" -> 60; "medium" -> 75; else -> 85 }
-                    val width = bitmap.width
-                    val height = bitmap.height
-                    var newWidth = width
-                    var newHeight = height
-                    if (width > maxDim || height > maxDim) {
-                        val ratio = Math.min(maxDim.toFloat() / width, maxDim.toFloat() / height)
-                        newWidth = (width * ratio).toInt()
-                        newHeight = (height * ratio).toInt()
-                    }
-                    val scaled = if (newWidth != width || newHeight != height) {
-                        android.graphics.Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-                    } else bitmap
-                    
-                    val compressedFile = java.io.File(context.cacheDir, "compressed_${file.name}.jpg")
-                    val out = java.io.FileOutputStream(compressedFile)
-                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, compressQuality, out)
-                    out.close()
-                    
-                    if (compressedFile.length() < file.length()) {
-                        finalFile = compressedFile
-                    }
-                }
-            } catch (e: Exception) {
-                Logger.error("CHAT_COMPRESS", "Error compressing image: ${e.message}")
-            }
+            val imageQuality = viewModel.mediaSettings.value.imageQuality
+            finalFile = compressImageFile(file, context.cacheDir, imageQuality)
         }
         
         val id = "dm-${finalFile.name}"
         com.noslop.app.mesh.MediaManager.copyFileToMediaDirectory(finalFile, type, id)
+        val sha256Hex = com.noslop.app.mesh.MediaManager.computeSha256(finalFile)
         return MediaMetadata(
             id = id,
             type = type,
@@ -215,7 +189,8 @@ fun ChatThreadScreen(
             originNode = localKeys?.onionAddress,
             ownerId = localKeys?.publicKeyB64,
             thumbnailB64 = com.noslop.app.mesh.MediaManager.generateTinyThumbnail(finalFile, type),
-            filename = finalFile.name
+            filename = finalFile.name,
+            sha256 = sha256Hex
         )
     }
 
@@ -299,12 +274,20 @@ fun ChatThreadScreen(
                 modifier = Modifier.fillMaxWidth().background(SurfaceDark).padding(horizontal = 8.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "Close chat thread".tr, tint = AccentGreen) }
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close chat thread".tr, tint = AccentGreen) }
                 Icon(imageVector = Icons.Default.Lock, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(text = peer.handle, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = TextLight)
+                        // D10: shown only while the verified fingerprint is still the current one.
+                        val currentFingerprint = remember(peer.publicKeyB64, peer.encPublicKeyB64) {
+                            CryptoService.deriveSafetyFingerprint(peer.publicKeyB64, peer.encPublicKeyB64)
+                        }
+                        if (currentFingerprint != null && peer.verifiedFingerprint == currentFingerprint) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(Icons.Default.VerifiedUser, contentDescription = "Verified contact".tr, tint = AccentGreen, modifier = Modifier.size(14.dp))
+                        }
                         if (peer.isTemporary) {
                             Spacer(modifier = Modifier.width(8.dp))
                             Box(modifier = Modifier.background(DestructiveRed.copy(alpha = 0.2f), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 2.dp)) {
@@ -382,10 +365,14 @@ fun ChatThreadScreen(
             )
         }
 
+        // D10b (C02): a changed encryption key is applied automatically (it is signed by the
+        // contact's identity key); this one-line notice stays until dismissed.
+        KeyChangeNotice(peer = peer, viewModel = viewModel)
+
         if (peer.isTemporary) {
             Box(modifier = Modifier.fillMaxWidth().background(SurfaceDark).padding(8.dp), contentAlignment = Alignment.Center) {
                 Button(
-                    onClick = { viewModel.requestConnection(peer.handle, peer.publicKeyB64, peer.onionAddress, peer.encPublicKeyB64, useBurnableIdentity = false) },
+                    onClick = { viewModel.requestConnection(peer.handle, peer.publicKeyB64, peer.onionAddress, peer.encPublicKeyB64, useBurnableIdentity = false, shareMainIdentity = true) },
                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlack, contentColor = AccentGreen),
                     border = BorderStroke(1.dp, AccentGreen)
                 ) { Text("Share Permanent Identity".tr) }
@@ -395,6 +382,10 @@ fun ChatThreadScreen(
         // Message List
         val downloadProgress by viewModel.downloadProgress.collectAsState()
         val listState = rememberLazyListState()
+
+        LaunchedEffect(peer.publicKeyB64) {
+            viewModel.syncDmsWithPeer(peer)
+        }
 
         LaunchedEffect(messages.size) {
             if (messages.isNotEmpty()) {
@@ -418,12 +409,33 @@ fun ChatThreadScreen(
                     var meta: MediaMetadata? = null
                     if (localKeys != null) {
                         val opponentEncPub = if (peer.encPublicKeyB64.isNotEmpty()) peer.encPublicKeyB64 else peer.publicKeyB64
-                        val plaintext = CryptoService.decryptDM(msg.ciphertext, msg.nonce, opponentEncPub, localKeys.encPrivateKeyB64) 
-                            ?: burnableKeys?.let { CryptoService.decryptDM(msg.ciphertext, msg.nonce, opponentEncPub, it.encPrivateKeyB64) }
+                        val plaintext = CryptoService.decryptDMForDisplay(
+                            ciphertextB64 = msg.ciphertext,
+                            nonceB64 = msg.nonce,
+                            theirEncPubB64 = opponentEncPub,
+                            myEncPrivB64 = localKeys.encPrivateKeyB64,
+                            myEdPub = localKeys.publicKeyB64,
+                            senderEdPub = msg.senderPub,
+                            peerEdPub = peer.publicKeyB64,
+                            msgId = msg.id,
+                            timestamp = msg.timestamp
+                        ) ?: burnableKeys?.let { bKeys ->
+                            CryptoService.decryptDMForDisplay(
+                                ciphertextB64 = msg.ciphertext,
+                                nonceB64 = msg.nonce,
+                                theirEncPubB64 = opponentEncPub,
+                                myEncPrivB64 = bKeys.encPrivateKeyB64,
+                                myEdPub = bKeys.publicKeyB64,
+                                senderEdPub = msg.senderPub,
+                                peerEdPub = peer.publicKeyB64,
+                                msgId = msg.id,
+                                timestamp = msg.timestamp
+                            )
+                        }
                             ?: msg.ciphertext
                         try {
-                            val obj = com.google.gson.Gson().fromJson(plaintext, com.google.gson.JsonObject::class.java)
-                            if (obj.has("media")) meta = com.google.gson.Gson().fromJson(obj.get("media"), MediaMetadata::class.java)
+                            val obj = com.noslop.app.util.Json.gson.fromJson(plaintext, com.google.gson.JsonObject::class.java)
+                            if (obj.has("media")) meta = com.noslop.app.util.Json.gson.fromJson(obj.get("media"), MediaMetadata::class.java)
                             text = if (obj.has("content")) obj.get("content").asString else plaintext
                         } catch (e: Exception) { text = plaintext }
                     }
@@ -480,13 +492,34 @@ fun ChatThreadScreen(
                                         if (replyMsg != null) {
                                             val replyTextRaw = if (localKeys != null) {
                                                 val oppPub = if (peer.encPublicKeyB64.isNotEmpty()) peer.encPublicKeyB64 else peer.publicKeyB64
-                                                CryptoService.decryptDM(replyMsg.ciphertext, replyMsg.nonce, oppPub, localKeys.encPrivateKeyB64)
-                                                    ?: burnableKeys?.let { CryptoService.decryptDM(replyMsg.ciphertext, replyMsg.nonce, oppPub, it.encPrivateKeyB64) }
+                                                CryptoService.decryptDMForDisplay(
+                                                    ciphertextB64 = replyMsg.ciphertext,
+                                                    nonceB64 = replyMsg.nonce,
+                                                    theirEncPubB64 = oppPub,
+                                                    myEncPrivB64 = localKeys.encPrivateKeyB64,
+                                                    myEdPub = localKeys.publicKeyB64,
+                                                    senderEdPub = replyMsg.senderPub,
+                                                    peerEdPub = peer.publicKeyB64,
+                                                    msgId = replyMsg.id,
+                                                    timestamp = replyMsg.timestamp
+                                                ) ?: burnableKeys?.let { bKeys ->
+                                                    CryptoService.decryptDMForDisplay(
+                                                        ciphertextB64 = replyMsg.ciphertext,
+                                                        nonceB64 = replyMsg.nonce,
+                                                        theirEncPubB64 = oppPub,
+                                                        myEncPrivB64 = bKeys.encPrivateKeyB64,
+                                                        myEdPub = bKeys.publicKeyB64,
+                                                        senderEdPub = replyMsg.senderPub,
+                                                        peerEdPub = peer.publicKeyB64,
+                                                        msgId = replyMsg.id,
+                                                        timestamp = replyMsg.timestamp
+                                                    )
+                                                }
                                             } else null
                                             var replyText = replyTextRaw
                                             if (replyTextRaw != null) {
                                                 try {
-                                                    val obj = com.google.gson.Gson().fromJson(replyTextRaw, com.google.gson.JsonObject::class.java)
+                                                    val obj = com.noslop.app.util.Json.gson.fromJson(replyTextRaw, com.google.gson.JsonObject::class.java)
                                                     replyText = if (obj.has("content")) obj.get("content").asString else replyTextRaw
                                                 } catch (e: Exception) { replyText = replyTextRaw }
                                             }
@@ -531,7 +564,7 @@ fun ChatThreadScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(32.dp))
+                                                    Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(32.dp))
                                                     Spacer(modifier = Modifier.width(12.dp))
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(parsedMediaMetadata?.filename ?: "Attached File", color = TextLight, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -558,29 +591,48 @@ fun ChatThreadScreen(
                                             ) {
                                                 val meta = parsedMediaMetadata ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
                                                 if (isGif) {
-                                                    val gifModel: Any? = if (mid.startsWith("noslop-gif://")) {
-                                                        val url = mid.removePrefix("noslop-gif://")
-                                                        if (url.startsWith("data:image/gif;base64,")) android.util.Base64.decode(url.substringAfter("base64,"), android.util.Base64.DEFAULT) else url
-                                                    } else if (isDownloaded && localFile != null) {
-                                                        localFile
-                                                    } else {
-                                                        val res = com.noslop.app.ui.resolveMediaUrl(resolvedUrl, context)
-                                                        if (res?.startsWith("file://") == true) java.io.File(res.removePrefix("file://")) else res
-                                                    }
+                                                    val rawGifUrl = if (mid.startsWith("noslop-gif://")) mid.removePrefix("noslop-gif://") else ""
+                                                    val isRemoteWeb = rawGifUrl.startsWith("http://") || rawGifUrl.startsWith("https://")
+                                                    var allowRemoteLoad by remember(mid) { mutableStateOf(!isRemoteWeb) }
 
-                                                    val gifImageLoader = remember {
-                                                        coil.ImageLoader.Builder(context)
-                                                            .okHttpClient { com.noslop.app.net.HttpClientProvider.activeClearnetClient }
-                                                            .components {
-                                                                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                                                                    add(coil.decode.ImageDecoderDecoder.Factory())
-                                                                }
-                                                                add(coil.decode.GifDecoder.Factory())
+                                                    if (isRemoteWeb && !allowRemoteLoad) {
+                                                        val host = try { android.net.Uri.parse(rawGifUrl).host ?: "remote host" } catch (_: Exception) { "remote host" }
+                                                        Box(
+                                                            modifier = Modifier.fillMaxWidth().height(80.dp).clip(RoundedCornerShape(8.dp)).background(PrimaryBlack.copy(alpha = 0.6f)).clickable { allowRemoteLoad = true },
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(8.dp)) {
+                                                                Icon(Icons.Default.Image, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(24.dp))
+                                                                Spacer(modifier = Modifier.height(4.dp))
+                                                                Text("Tap to load GIF from {host}".tr.replace("{host}", host), color = TextLight, fontSize = 11.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                                                             }
-                                                            .build()
-                                                    }
+                                                        }
+                                                    } else {
+                                                        val gifModel: Any? = if (mid.startsWith("noslop-gif://")) {
+                                                            val url = mid.removePrefix("noslop-gif://")
+                                                            if (url.startsWith("data:image/gif;base64,")) android.util.Base64.decode(url.substringAfter("base64,"), android.util.Base64.DEFAULT) else url
+                                                        } else if (isDownloaded && localFile != null) {
+                                                            localFile
+                                                        } else {
+                                                            val res = com.noslop.app.ui.resolveMediaUrl(resolvedUrl, context)
+                                                            if (res?.startsWith("file://") == true) java.io.File(res.removePrefix("file://")) else res
+                                                        }
 
-                                                    coil.compose.AsyncImage(model = gifModel, imageLoader = gifImageLoader, contentDescription = "GIF".tr, contentScale = androidx.compose.ui.layout.ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                                        val gifImageLoader = remember {
+                                                            coil.ImageLoader.Builder(context)
+                                                                .okHttpClient { com.noslop.app.net.HttpClientProvider.activeClearnetClient }
+                                                                .components {
+                                                                    com.noslop.app.ui.EncryptedMediaImages.install(this) // NOSLOP_MEDIA_ENCRYPTION_V1
+                                                                    if (android.os.Build.VERSION.SDK_INT >= 28) {
+                                                                        add(coil.decode.ImageDecoderDecoder.Factory())
+                                                                    }
+                                                                    add(coil.decode.GifDecoder.Factory())
+                                                                }
+                                                                .build()
+                                                        }
+
+                                                        coil.compose.AsyncImage(model = gifModel, imageLoader = gifImageLoader, contentDescription = "GIF".tr, contentScale = androidx.compose.ui.layout.ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                                    }
                                                 } else if (meta?.thumbnailB64 != null && isVideo) {
                                                     val decoded = android.util.Base64.decode(meta.thumbnailB64, android.util.Base64.DEFAULT)
                                                     coil.compose.AsyncImage(model = decoded, contentDescription = "Video Thumbnail".tr, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -602,6 +654,7 @@ fun ChatThreadScreen(
                                             }
                                         } else {
                                             val progress = downloadProgress[mid] ?: 0
+                                            val isDownloading = downloadProgress.containsKey(mid)
                                             Box(
                                                 modifier = Modifier.padding(top = 8.dp).fillMaxWidth().height(120.dp).clip(RoundedCornerShape(8.dp)).border(1.dp, BorderSubtle, RoundedCornerShape(8.dp)).background(PrimaryBlack.copy(alpha = 0.5f)).clickable {
                                                     val meta = parsedMediaMetadata ?: com.noslop.app.mesh.MediaManager.getMetadataSync(mid)
@@ -614,9 +667,14 @@ fun ChatThreadScreen(
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                     Icon(Icons.Default.Download, contentDescription = "Download".tr, tint = AccentGreen, modifier = Modifier.size(36.dp))
                                                     Spacer(modifier = Modifier.height(8.dp))
-                                                    if (progress > 0) {
-                                                        LinearProgressIndicator(progress = { progress / 100f }, color = AccentGreen, modifier = Modifier.width(80.dp))
-                                                        Text("Downloading $progress%", color = TextLight, fontSize = 10.sp)
+                                                    if (isDownloading) {
+                                                        if (progress > 0) {
+                                                            LinearProgressIndicator(progress = { progress / 100f }, color = AccentGreen, modifier = Modifier.width(80.dp))
+                                                            Text("Downloading $progress%", color = TextLight, fontSize = 10.sp)
+                                                        } else {
+                                                            LinearProgressIndicator(color = AccentGreen, modifier = Modifier.width(80.dp))
+                                                            Text("Connecting...".tr, color = TextLight, fontSize = 10.sp)
+                                                        }
                                                     } else {
                                                         Text("Tap to Download".tr, color = TextLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                                     }
@@ -634,6 +692,44 @@ fun ChatThreadScreen(
                                             color = if (isSelf) PrimaryBlack.copy(alpha = 0.6f) else TextMuted,
                                             fontSize = 9.sp,
                                         )
+                                        if (isSelf) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            when (msg.deliveryStatus) {
+                                                "SENDING" -> {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Schedule,
+                                                        contentDescription = "Sending...".tr,
+                                                        tint = PrimaryBlack.copy(alpha = 0.6f),
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                }
+                                                "SENT" -> {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = "Sent".tr,
+                                                        tint = PrimaryBlack.copy(alpha = 0.6f),
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                }
+                                                "DELIVERED" -> {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DoneAll,
+                                                        contentDescription = "Delivered".tr,
+                                                        tint = PrimaryBlack.copy(alpha = 0.8f),
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                }
+                                                "FAILED" -> {
+                                                    // R3: the outbox gave up (7 days, or 50 deliveries with no ACK). Tap to send again.
+                                                    Icon(
+                                                        imageVector = Icons.Default.ErrorOutline,
+                                                        contentDescription = "Not delivered. Tap to retry".tr,
+                                                        tint = DestructiveRed,
+                                                        modifier = Modifier.size(12.dp).clickable { viewModel.retryFailedMessage(msg.id) }
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Icon(Icons.Default.AddReaction, contentDescription = "React".tr, tint = if (isSelf) PrimaryBlack.copy(alpha = 0.6f) else TextMuted, modifier = Modifier.size(12.dp).clickable { showReactionPicker = true })
                                         Spacer(modifier = Modifier.width(4.dp))
@@ -796,17 +892,43 @@ fun ChatInputBar(
             IconButton(onClick = onLaunchCamera) { Icon(Icons.Default.CameraAlt, contentDescription = "Camera".tr, tint = TextMuted) }
         }
 
+        val coroutineScope = rememberCoroutineScope()
+        var typingStopJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+        var wasTyping by remember { mutableStateOf(false) }
+        var lastTypingSentTime by remember { mutableLongStateOf(0L) }
+
         AndroidGifTextField(
             value = rawText,
             onValueChange = { 
                 rawText = it
-                onTyping(it.isNotEmpty())
+                val isTyping = it.isNotEmpty()
+                val now = System.currentTimeMillis()
+                if (isTyping) {
+                    if (!wasTyping || (now - lastTypingSentTime > 6000L)) {
+                        wasTyping = true
+                        lastTypingSentTime = now
+                        onTyping(true)
+                    }
+                    typingStopJob?.cancel()
+                    typingStopJob = coroutineScope.launch {
+                        kotlinx.coroutines.delay(4000L)
+                        wasTyping = false
+                        onTyping(false)
+                    }
+                } else if (wasTyping) {
+                    wasTyping = false
+                    typingStopJob?.cancel()
+                    onTyping(false)
+                }
             },
             hint = "Message...",
             onMediaAttached = onMediaAttached,
             sendOnEnter = isSendOnEnterEnabled,
             onSend = { 
                 if (rawText.isNotBlank() || hasAttachment) {
+                    typingStopJob?.cancel()
+                    wasTyping = false
+                    onTyping(false)
                     onSendMessage(rawText)
                     rawText = ""
                 }
@@ -819,6 +941,8 @@ fun ChatInputBar(
         IconButton(
             onClick = {
                 if (rawText.isNotBlank() || hasAttachment) {
+                    typingStopJob?.cancel()
+                    onTyping(false)
                     onSendMessage(rawText)
                     rawText = ""
                 }
@@ -826,6 +950,45 @@ fun ChatInputBar(
             modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(AccentGreen)
         ) {
             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send".tr, tint = PrimaryBlack)
+        }
+    }
+}
+
+/**
+ * D10b: one line saying the contact's security key changed (usually a reinstall or a restore). The
+ * new key is already in use; any in-person verification was reset with it.
+ */
+@Composable
+private fun KeyChangeNotice(peer: Peer, viewModel: NoSlopViewModel) {
+    var changedAt by remember(peer.publicKeyB64) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(peer.publicKeyB64, peer.encPublicKeyB64) {
+        changedAt = viewModel.keyChangedAt(peer.publicKeyB64)
+    }
+    val at = changedAt ?: return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(TemporaryAmber.copy(alpha = 0.12f))
+            .padding(start = 12.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.Info, contentDescription = null, tint = TemporaryAmber, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = "{handle}'s security key changed on {date}, usually after a reinstall or a restore.".tr
+                .replace("{handle}", peer.handle)
+                .replace("{date}", SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(at))),
+            color = TextLight,
+            fontSize = 12.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = {
+            viewModel.dismissKeyChangeNotice(peer.publicKeyB64)
+            changedAt = null
+        }) {
+            Text("Dismiss".tr, color = TemporaryAmber, fontSize = 12.sp)
         }
     }
 }

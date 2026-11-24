@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -44,13 +45,13 @@ fun LogsViewerScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
                 }
                 Text("System Logs".tr, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = TextLight)
             }
 
             Row {
-                IconButton(onClick = { viewModel.copyLogToClipboard(context) }) {
+                IconButton(onClick = { viewModel.copyLogToClipboard(context, selectedLevelFilter) }) {
                     Icon(Icons.Default.ContentCopy, contentDescription = "Copy logs".tr, tint = AccentGreen)
                 }
                 IconButton(onClick = { viewModel.clearLogFile() }) {

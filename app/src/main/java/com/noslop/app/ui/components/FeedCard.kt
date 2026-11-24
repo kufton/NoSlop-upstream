@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -44,6 +45,7 @@ private fun getSourceLabel(item: FeedItem): String {
         "youtube" -> "YouTube"
         "reddit" -> "Reddit"
         "pexels" -> "Pexels"
+        "jamendo" -> "Jamendo"
         "internet_archive" -> "Archive.org"
         "podcast_index" -> "Podcast"
         "newsapi" -> "News"
@@ -53,6 +55,8 @@ private fun getSourceLabel(item: FeedItem): String {
         "wikimedia" -> "Wikimedia"
         "wikipedia" -> "Wikipedia"
         "hackernews", "hn" -> "Hacker News"
+        "openverse" -> "Openverse"
+        "artic" -> "Art Institute"
         else -> null
     }
     if (fromApi != null) return fromApi
@@ -87,38 +91,7 @@ private fun getSourceLabel(item: FeedItem): String {
 
 private fun <T> emptyFlow(): kotlinx.coroutines.flow.Flow<List<T>> = kotlinx.coroutines.flow.flowOf(emptyList())
 
-@Composable
-fun FullScreenImage(url: String) {
-    val context = LocalContext.current
-    val mediaSettings by com.noslop.app.NoSlopApp.repository.mediaSettingsFlow.collectAsState()
-    val request = coil.request.ImageRequest.Builder(context)
-        .data(url)
-        .apply {
-            // --- NOSLOP_IMAGE_SOURCES_V1 --- see MediaComponents: "high" is the
-            // default and had no size ceiling, so originals decoded full-res.
-            when (mediaSettings.imageQuality) {
-                "low" -> size(640)
-                "medium" -> size(960)
-                else -> size(1600)
-            }
-        }
-        .memoryCacheKey(url + "_" + mediaSettings.imageQuality)
-        .diskCacheKey(url + "_" + mediaSettings.imageQuality)
-        .build()
-
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        coil.compose.AsyncImage(
-            model = request,
-            contentDescription = null,
-            modifier = Modifier.fillMaxWidth().aspectRatio(1f),
-            contentScale = ContentScale.Fit
-        )
-    }
-}
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullScreenFeedCard(
     item: FeedItem, 
@@ -134,11 +107,12 @@ fun FullScreenFeedCard(
                   else ""
     val content = remember(rawText) { com.noslop.app.feeds.FeedParser.stripHtml(rawText) }
     val context = LocalContext.current
-    val resolvedUrl = resolveMediaUrl(item.mediaUrl, context)
+    val resolvedUrl = resolveMediaUrl(item.mediaUrl ?: (if (item.mediaType == "image") item.thumbnailUrl else null), context)
 
-    val isVisualCategory = item.apiSource in listOf("pexels", "nasa") || item.sourceId in listOf("hi-fructose", "juxtapoz", "colossal", "500px-popular", "flickr-explore", "petapixel")
-    val hasVisualMedia = item.mediaType == "image" || (resolvedUrl?.let { url -> 
-        url.contains(".jpg") || url.contains(".jpeg") || url.contains(".png") || url.contains(".webp")
+    val displayImageUrl = resolvedUrl ?: item.thumbnailUrl
+    val isVisualCategory = item.apiSource in listOf("pexels", "nasa", "wikimedia", "artic", "openverse") || item.sourceId in listOf("hi-fructose", "juxtapoz", "colossal", "500px-popular", "flickr-explore", "petapixel")
+    val hasVisualMedia = item.mediaType == "image" || (displayImageUrl?.let { url -> 
+        url.contains(".jpg") || url.contains(".jpeg") || url.contains(".png") || url.contains(".webp") || url.contains(".gif")
     } ?: false)
 
     Box(
@@ -161,7 +135,7 @@ fun FullScreenFeedCard(
                     var newlyDownloaded by remember { mutableStateOf(false) }
                     val isDownloaded = newlyDownloaded || (rawMediaId != null && com.noslop.app.mesh.MediaManager.isMediaDownloaded(rawMediaId, item.mediaType ?: "video"))
                     val canPlay = isDownloaded || !isMesh || item.url != null
-                    val stableKeyForRestore = item.mediaUrl ?: item.url
+                    val stableKeyForRestore = (item.mediaUrl ?: item.url)?.trim()?.takeIf { it.isNotBlank() }
 
                     if (canPlay) {
                         VideoPlayer(url = resolvedUrl, isVisible = isVisible, isNextSlide = isNextSlide, thumbnailUrl = item.thumbnailUrl, stableKey = stableKeyForRestore)
@@ -220,13 +194,22 @@ fun FullScreenFeedCard(
                     AudioPlayer(url = resolvedUrl, isVisible = isVisible, stableKey = stableKeyForRestore)
                 }
                 isVisualCategory && hasVisualMedia -> {
-                    BlurredImageBackground(url = resolvedUrl, fallbackUrl = item.thumbnailUrl)
+                    val fallback = if (!item.thumbnailUrl.isNullOrBlank() && item.thumbnailUrl != displayImageUrl) item.thumbnailUrl else null
+                    BlurredImageBackground(url = displayImageUrl ?: resolvedUrl ?: "", fallbackUrl = fallback)
+                }
+                item.mediaType == "image" || 
+                (displayImageUrl != null && (displayImageUrl.contains(".jpg") || 
+                displayImageUrl.contains(".jpeg") || 
+                displayImageUrl.contains(".png") || 
+                displayImageUrl.contains(".webp") || 
+                displayImageUrl.contains(".gif"))) -> {
+                    BlurredImageBackground(url = displayImageUrl ?: "", fallbackUrl = item.thumbnailUrl)
                 }
                 item.mediaType == "image" || 
                 resolvedUrl.contains(".jpg") || 
                 resolvedUrl.contains(".jpeg") || 
                 resolvedUrl.contains(".png") || 
-                resolvedUrl.contains(".webp") ||
+                resolvedUrl.contains(".webp") || 
                 resolvedUrl.contains(".gif") -> {
                     BlurredImageBackground(url = resolvedUrl, fallbackUrl = item.thumbnailUrl)
                 }
@@ -275,14 +258,21 @@ fun FullScreenFeedCard(
             ) {
                 Column(modifier = Modifier.fillMaxWidth(0.8f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        // NOSLOP_SOURCE_CREDIT_V1 — the source badge links back to the item's own page.
+                        var showSourcePage by remember { mutableStateOf(false) }
+                        val sourcePage = item.url?.takeIf { it.startsWith("http") }
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(AccentGreen.copy(alpha = 0.15f))
+                                .then(if (sourcePage != null) Modifier.clickable { showSourcePage = true } else Modifier)
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             val badgeText = getSourceLabel(item)
-                            Text(badgeText, color = AccentGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(if (sourcePage != null) "$badgeText ↗" else badgeText, color = AccentGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (showSourcePage && sourcePage != null) {
+                            com.noslop.app.ui.ArticleWebViewDialog(url = sourcePage, title = item.title, onDismiss = { showSourcePage = false })
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         val creatorKeywords by (viewModel?.creatorKeywords ?: kotlinx.coroutines.flow.MutableStateFlow("")).collectAsState()
@@ -307,10 +297,18 @@ fun FullScreenFeedCard(
                             val isAlreadyIn = currentKeywordsSet.any { it.equals(authorName, ignoreCase = true) }
                             val bannedList = viewModel?.bannedChannels?.collectAsState()?.value ?: emptyList()
                             val isBanned = bannedList.any { it.equals(authorName, ignoreCase = true) }
+                            val allFeedItems by (viewModel?.feedItems ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
+                            val creatorFeedItems = remember(authorName, allFeedItems) {
+                                allFeedItems.filter { it.author?.equals(authorName, ignoreCase = true) == true }
+                            }
                             com.noslop.app.ui.components.ChannelPreferenceModal(
                                 channelName = authorName,
                                 isAlreadyInPreferences = isAlreadyIn,
                                 isBanned = isBanned,
+                                creatorItems = creatorFeedItems,
+                                onItemClick = { clickedItem ->
+                                    viewModel?.ensurePostInFeed(clickedItem.id)
+                                },
                                 onAdd = {
                                     val updated = (currentKeywordsSet + authorName).joinToString(", ")
                                     viewModel?.saveCreatorKeywords(updated)
@@ -336,6 +334,19 @@ fun FullScreenFeedCard(
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
+
+                    // NOSLOP_SOURCE_CREDIT_V1 — openly licensed media show their licence.
+                    val licenceLine = SourceCredit.licenceLine(item.apiSource, item.excerpt)
+                    if (licenceLine != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = licenceLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
@@ -372,6 +383,30 @@ fun FullScreenFeedCard(
         val showSoftBlockOverlay = isSoftBlocked && !revealOverride && !isContentTransparencyEnabled
         val showTransparencyBadge = isSoftBlocked && isContentTransparencyEnabled
 
+        // NOSLOP_CLEARNET_SHARE_V1 — share to the mesh, or the original link to any app.
+        var showShareChoice by remember { mutableStateOf(false) }
+        val shareContext = LocalContext.current
+        if (showShareChoice) {
+            AlertDialog(
+                onDismissRequest = { showShareChoice = false },
+                containerColor = SurfaceDark,
+                title = { Text("Share".tr, color = TextLight, fontWeight = FontWeight.Bold) },
+                text = { Text("Share it with your mesh, or send its link to any app.".tr, color = TextMuted) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showShareChoice = false
+                        item.url?.let { ClearnetShare.send(shareContext, item.title, it) }
+                    }) { Text("Share link".tr, color = AccentGreen) }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        showShareChoice = false
+                        onShareToMesh()
+                    }) { Text("Share to mesh".tr, color = TextLight) }
+                }
+            )
+        }
+
         Box(modifier = Modifier.fillMaxSize()) {
             OverlayInteractions(
                 isMesh = false,
@@ -381,7 +416,7 @@ fun FullScreenFeedCard(
                 onToggleSave = { viewModel?.toggleItemSavedState(item.id, !item.isSaved) },
                 onLike = { viewModel?.reactToFeedItem(item, "like") },
                 onReaction = { type -> viewModel?.reactToFeedItem(item, type) },
-                onShare = onShareToMesh,
+                onShare = { if (ClearnetShareText.canShare(item.url)) showShareChoice = true else onShareToMesh() },
                 onComment = { 
                     viewModel?.bridgeFeedItemToMesh(item)
                     viewModel?.openCommentsForPost(anchorId)
@@ -422,12 +457,14 @@ fun FullScreenFeedCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullScreenMeshCardV2(
     post: MeshPost,
     isVisible: Boolean = true,
     isNextSlide: Boolean = false,
     onShareToMesh: () -> Unit,
+    onEditPost: ((MeshPost) -> Unit)? = null,
     viewModel: NoSlopViewModel? = null,
     bottomSlideOffset: Float = 0f,
     rightSlideOffset: Float = 0f,
@@ -445,6 +482,8 @@ fun FullScreenMeshCardV2(
     }
 
     val myPubKey = viewModel?.localKeys?.collectAsState()?.value?.publicKeyB64
+    val burnablePubKey = viewModel?.burnableKeys?.collectAsState()?.value?.publicKeyB64
+    val isMyPost = post.authorPublicKeyB64 == myPubKey || (burnablePubKey != null && post.authorPublicKeyB64 == burnablePubKey)
     val allPeers by (viewModel?.peers ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
     val resolveOriginOnion: () -> String? = {
         val rawOrigin = post.mediaUrl?.substringAfter("noslop://")?.substringBefore("/") ?: ""
@@ -455,6 +494,30 @@ fun FullScreenMeshCardV2(
             if (authorPub.isNotBlank()) {
                 allPeers.find { it.publicKeyB64 == authorPub }?.onionAddress?.takeIf { it.endsWith(".onion") }
             } else null
+        }
+    }
+
+    val rawMediaId = post.mediaUrl?.substringAfterLast("/")
+    var newlyDownloaded by remember { mutableStateOf(false) }
+    val isDownloaded = newlyDownloaded || (rawMediaId != null && com.noslop.app.mesh.MediaManager.isMediaDownloaded(rawMediaId, effectiveMediaType ?: "video"))
+
+    // Automatically trigger auto-download if enabled and not already running
+    LaunchedEffect(post.id, isDownloaded) {
+        if (!isDownloaded && rawMediaId != null && !com.noslop.app.mesh.MediaManager.isMediaDownloadingOrRecovering(rawMediaId)) {
+            val accurateMeta = com.noslop.app.mesh.MediaMetadata(
+                id = rawMediaId,
+                type = effectiveMediaType ?: "video",
+                mimeType = if (effectiveMediaType == "audio") "audio/mp4" else "video/mp4",
+                size = post.mediaSize,
+                chunkCount = if (post.mediaSize > 0) (post.mediaSize / (256 * 1024)).toInt() + 1 else 999
+            )
+            val origin = resolveOriginOnion()
+            com.noslop.app.mesh.MediaManager.checkAndAutoDownload(
+                accurateMeta,
+                "friends",
+                post.authorPublicKeyB64,
+                origin
+            )
         }
     }
 
@@ -472,15 +535,19 @@ fun FullScreenMeshCardV2(
                 resolvedUrl.contains("youtube") ||
                 resolvedUrl.contains("vimeo") ||
                 resolvedUrl.contains("archive.org/embed") -> {
-                    val rawMediaId = post.mediaUrl?.substringAfterLast("/")
-                    
-                    var newlyDownloaded by remember { mutableStateOf(false) }
-                    val isDownloaded = newlyDownloaded || (rawMediaId != null && com.noslop.app.mesh.MediaManager.isMediaDownloaded(rawMediaId, effectiveMediaType ?: "video"))
                     val canPlay = isDownloaded || post.clearnetUrl != null || post.mediaUrl == null
                     val stableKeyForRestore = post.mediaUrl ?: post.clearnetUrl
 
                     if (canPlay) {
-                        VideoPlayer(url = resolvedUrl, isVisible = isVisible, isNextSlide = isNextSlide, thumbnailUrl = post.clearnetThumbnailUrl, thumbnailB64 = if (post.mediaUrl != null) post.thumbnailB64 else null, stableKey = stableKeyForRestore)
+                        VideoPlayer(
+                            url = resolvedUrl,
+                            isVisible = isVisible,
+                            isNextSlide = isNextSlide,
+                            thumbnailUrl = post.clearnetThumbnailUrl,
+                            thumbnailB64 = if (post.mediaUrl != null) post.thumbnailB64 else null,
+                            stableKey = stableKeyForRestore,
+                            onPlaybackStarted = { viewModel?.markMeshMediaPlaybackStarted(post.id) }
+                        )
                     } else {
                         val downloadProgress by (viewModel?.downloadProgress?.collectAsState() ?: androidx.compose.runtime.mutableStateOf(emptyMap()))
                         val progress = rawMediaId?.let { downloadProgress[it] } ?: 0
@@ -517,8 +584,13 @@ fun FullScreenMeshCardV2(
                                         val progressState = rawMediaId?.let { downloadProgress[it] }
                                         if (progressState != null) {
                                             Spacer(modifier = Modifier.height(8.dp))
-                                            LinearProgressIndicator(progress = { progressState / 100f }, color = AccentGreen)
-                                            Text(if (progressState == 0) "Starting Download...".tr else "Downloading {progress}%".tr.replace("{progress}", progressState.toString()), color = TextLight, fontSize = 12.sp)
+                                            if (progressState > 0) {
+                                                LinearProgressIndicator(progress = { progressState / 100f }, color = AccentGreen)
+                                                Text("Downloading {progress}%".tr.replace("{progress}", progressState.toString()), color = TextLight, fontSize = 12.sp)
+                                            } else {
+                                                LinearProgressIndicator(color = AccentGreen, modifier = Modifier.width(100.dp))
+                                                Text("Connecting & downloading...".tr, color = TextLight, fontSize = 12.sp)
+                                            }
                                         } else {
                                             Text("Tap to Download Video".tr, color = TextLight, fontWeight = FontWeight.Bold)
                                         }
@@ -532,19 +604,21 @@ fun FullScreenMeshCardV2(
                 }
                 effectiveMediaType == "audio" || 
                 resolvedUrl.contains(".mp3") || 
-                resolvedUrl.contains(".wav") ||
-                resolvedUrl.contains(".m4a") ||
-                resolvedUrl.contains(".aac") ||
-                resolvedUrl.contains(".ogg") ||
+                resolvedUrl.contains(".wav") || 
+                resolvedUrl.contains(".m4a") || 
+                resolvedUrl.contains(".aac") || 
+                resolvedUrl.contains(".ogg") || 
                 resolvedUrl.contains(".flac") -> {
-                    val rawMediaId = post.mediaUrl?.substringAfterLast("/")
-                    var newlyDownloaded by remember { mutableStateOf(false) }
-                    val isDownloaded = newlyDownloaded || (rawMediaId != null && com.noslop.app.mesh.MediaManager.isMediaDownloaded(rawMediaId, "audio"))
                     val canPlay = isDownloaded || post.clearnetUrl != null || post.mediaUrl == null
 
                     if (canPlay) {
                         val stableKeyForRestore = post.mediaUrl ?: post.clearnetUrl
-                        AudioPlayer(url = resolvedUrl, isVisible = isVisible, stableKey = stableKeyForRestore)
+                        AudioPlayer(
+                            url = resolvedUrl,
+                            isVisible = isVisible,
+                            stableKey = stableKeyForRestore,
+                            onPlaybackStarted = { viewModel?.markMeshMediaPlaybackStarted(post.id) }
+                        )
                     } else {
                         val downloadProgress by (viewModel?.downloadProgress?.collectAsState() ?: androidx.compose.runtime.mutableStateOf(emptyMap()))
                         val progress = rawMediaId?.let { downloadProgress[it] } ?: 0
@@ -579,8 +653,13 @@ fun FullScreenMeshCardV2(
                                         val progressState = rawMediaId?.let { downloadProgress[it] }
                                         if (progressState != null) {
                                             Spacer(modifier = Modifier.height(8.dp))
-                                            LinearProgressIndicator(progress = { progressState / 100f }, color = AccentGreen)
-                                            Text(if (progressState == 0) "Starting Download...".tr else "Downloading {progress}%".tr.replace("{progress}", progressState.toString()), color = TextLight, fontSize = 12.sp)
+                                            if (progressState > 0) {
+                                                LinearProgressIndicator(progress = { progressState / 100f }, color = AccentGreen)
+                                                Text("Downloading {progress}%".tr.replace("{progress}", progressState.toString()), color = TextLight, fontSize = 12.sp)
+                                            } else {
+                                                LinearProgressIndicator(color = AccentGreen, modifier = Modifier.width(100.dp))
+                                                Text("Connecting & downloading...".tr, color = TextLight, fontSize = 12.sp)
+                                            }
                                         } else {
                                             Text("Tap to Download Audio".tr, color = TextLight, fontWeight = FontWeight.Bold)
                                         }
@@ -594,16 +673,18 @@ fun FullScreenMeshCardV2(
                 resolvedUrl.contains(".jpg") || 
                 resolvedUrl.contains(".jpeg") || 
                 resolvedUrl.contains(".png") || 
-                resolvedUrl.contains(".webp") ||
+                resolvedUrl.contains(".webp") || 
                 resolvedUrl.contains(".gif") -> {
-                    val rawMediaId = post.mediaUrl?.substringAfterLast("/")
-                    var newlyDownloaded by remember { mutableStateOf(false) }
-                    val isDownloaded = newlyDownloaded || (rawMediaId != null && com.noslop.app.mesh.MediaManager.isMediaDownloaded(rawMediaId, "image"))
                     val canShow = isDownloaded || post.clearnetUrl != null || post.mediaUrl == null
 
                     if (canShow) {
                         val imageUrl = if (post.mediaUrl == null && post.clearnetThumbnailUrl != null) post.clearnetThumbnailUrl else resolvedUrl
                         BlurredImageBackground(url = imageUrl ?: "", thumbnailB64 = post.thumbnailB64, fallbackUrl = post.clearnetThumbnailUrl)
+                        // An image or GIF is "played" once it is on screen. Without this the post was
+                        // never marked seen (only video reported playback) and kept returning in Mesh.
+                        if (isVisible) {
+                            LaunchedEffect(post.id) { viewModel?.markMeshMediaPlaybackStarted(post.id) }
+                        }
                     } else {
                         val downloadProgress by (viewModel?.downloadProgress?.collectAsState() ?: androidx.compose.runtime.mutableStateOf(emptyMap()))
                         val progress = rawMediaId?.let { downloadProgress[it] } ?: 0
@@ -631,10 +712,16 @@ fun FullScreenMeshCardV2(
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Icon(Icons.Default.Download, contentDescription = "Download".tr, tint = AccentGreen, modifier = Modifier.size(48.dp))
-                                        if (progress > 0) {
+                                        val isDownloading = rawMediaId != null && downloadProgress.containsKey(rawMediaId)
+                                        if (isDownloading) {
                                             Spacer(modifier = Modifier.height(8.dp))
-                                            LinearProgressIndicator(progress = { progress / 100f }, color = AccentGreen)
-                                            Text("Downloading $progress%", color = TextLight, fontSize = 12.sp)
+                                            if (progress > 0) {
+                                                LinearProgressIndicator(progress = { progress / 100f }, color = AccentGreen)
+                                                Text("Downloading $progress%", color = TextLight, fontSize = 12.sp)
+                                            } else {
+                                                LinearProgressIndicator(color = AccentGreen, modifier = Modifier.width(100.dp))
+                                                Text("Connecting & downloading...".tr, color = TextLight, fontSize = 12.sp)
+                                            }
                                         } else {
                                             Text("Tap to Download Image".tr, color = TextLight, fontWeight = FontWeight.Bold)
                                         }
@@ -660,7 +747,7 @@ fun FullScreenMeshCardV2(
                                 .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
                                 .padding(32.dp)
                         ) {
-                            Icon(Icons.Default.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(64.dp))
+                            Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = "File".tr, tint = AccentGreen, modifier = Modifier.size(64.dp))
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(post.clearnetTitle ?: "Attached File", color = TextLight, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(modifier = Modifier.height(16.dp))
@@ -729,247 +816,369 @@ fun FullScreenMeshCardV2(
             )
         }
 
-        val isArticle = post.mediaType.isNullOrEmpty() && post.clearnetMediaType.isNullOrEmpty() && post.clearnetUrl == null
-        if (true) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart)
-                    .graphicsLayer { 
-                        translationY = bottomSlideOffset 
-                        alpha = if (bottomSlideOffset > 0f) (1f - (bottomSlideOffset / 300f)).coerceIn(0f, 1f) else 1f
-                    }
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, PrimaryBlack.copy(alpha = 0.85f))
-                        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomStart)
+                .graphicsLayer { 
+                    translationY = bottomSlideOffset 
+                    alpha = if (bottomSlideOffset > 0f) (1f - (bottomSlideOffset / 300f)).coerceIn(0f, 1f) else 1f
+                }
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, PrimaryBlack.copy(alpha = 0.85f))
                     )
-                    .padding(horizontal = 24.dp, vertical = 32.dp)
+                )
+                .padding(horizontal = 24.dp, vertical = 32.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(0.8f)
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(0.8f)
+                var showUserInfoDialog by remember { mutableStateOf(false) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { showUserInfoDialog = true }
                 ) {
-                    var showUserInfoDialog by remember { mutableStateOf(false) }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable { showUserInfoDialog = true }
-                    ) {
-                        if (post.authorAvatarB64 != null) {
-                            val bitmap = remember(post.authorAvatarB64) {
-                                try {
-                                    val bytes = android.util.Base64.decode(post.authorAvatarB64, android.util.Base64.DEFAULT)
-                                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                } catch (e: Exception) { null }
-                            }
-                            if (bitmap != null) {
-                                androidx.compose.foundation.Image(
-                                    bitmap = bitmap,
-                                    contentDescription = "Avatar".tr,
-                                    modifier = Modifier.size(24.dp).clip(CircleShape),
-                                    contentScale = ContentScale.Crop
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
+                    if (post.authorAvatarB64 != null) {
+                        val bitmap = remember(post.authorAvatarB64) {
+                            try {
+                                val bytes = android.util.Base64.decode(post.authorAvatarB64, android.util.Base64.DEFAULT)
+                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            } catch (e: Exception) { null }
                         }
-                        Text(displayHandle, color = AccentGreen, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                        if (bitmap != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = bitmap,
+                                contentDescription = "Avatar".tr,
+                                modifier = Modifier.size(24.dp).clip(CircleShape),
+                                contentScale = ContentScale.Crop
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                    }
+                    Text(displayHandle, color = AccentGreen, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                    // D08/D10: media the author's signature does not cover can't be checked after download.
+                    if (post.mediaUrl != null && !isMyPost && viewModel != null) {
+                        val mediaVerified by produceState(initialValue = true, post.id, post.signature) {
+                            value = viewModel.isMeshPostMediaVerified(post)
+                        }
+                        if (!mediaVerified) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            UnverifiedMediaChip()
+                        }
                     }
 
-                    if (showUserInfoDialog) {
-                        val allPeers by (viewModel?.peers ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
-                        val discPeers by (viewModel?.discoverablePeers ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
-                        val peer = allPeers.find { it.publicKeyB64 == post.authorPublicKeyB64 }
-                        val discPeer = discPeers.find { it.publicKeyB64 == post.authorPublicKeyB64 }
-                        val isTrusted = peer?.isTrusted == true
-                        val isSelf = post.authorPublicKeyB64 == myPubKey
+                }
 
-                        var showConnectWarning by remember { mutableStateOf(false) }
-                        
-                        val targetOnion = discPeer?.onionAddress ?: peer?.onionAddress
-                        val targetEncPub = discPeer?.encPublicKeyB64 ?: peer?.encPublicKeyB64 ?: ""
+                if (showUserInfoDialog) {
+                    val allPeers by (viewModel?.peers ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
+                    val discPeers by (viewModel?.discoverablePeers ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
+                    val peer = allPeers.find { it.publicKeyB64 == post.authorPublicKeyB64 }
+                    val discPeer = discPeers.find { it.publicKeyB64 == post.authorPublicKeyB64 }
+                    val isTrusted = peer?.isTrusted == true
+                    val isSelf = isMyPost
+                    val isCreator = peer?.isCreator == true || discPeer?.isCreator == true || post.authorPublicKeyB64 == com.noslop.app.data.NoSlopRepository.OFFICIAL_CREATOR_PUBKEY
+                    val effectiveDonationUrl = if (post.authorPublicKeyB64 == com.noslop.app.data.NoSlopRepository.OFFICIAL_CREATOR_PUBKEY) {
+                        peer?.fundMeLink?.takeIf { it.isNotBlank() } ?: discPeer?.fundMeLink?.takeIf { it.isNotBlank() } ?: "https://donate.stripe.com/dRmfZae1F0jNfPNfFC9fW00"
+                    } else {
+                        peer?.fundMeLink?.takeIf { it.isNotBlank() } ?: discPeer?.fundMeLink?.takeIf { it.isNotBlank() }
+                    }
+                    var activeDonationUrl by remember { mutableStateOf<String?>(null) }
+                    var showConnectWarning by remember { mutableStateOf(false) }
+                    
+                    val targetOnion = discPeer?.onionAddress ?: peer?.onionAddress
+                    val targetEncPub = discPeer?.encPublicKeyB64 ?: peer?.encPublicKeyB64 ?: ""
 
-                        AlertDialog(
-                            onDismissRequest = { showUserInfoDialog = false },
-                            title = { Text("User Profile".tr, color = AccentGreen, fontWeight = FontWeight.Bold) },
-                            text = {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    if (post.authorAvatarB64 != null) {
-                                        val bitmap = remember(post.authorAvatarB64) {
-                                            try {
-                                                val bytes = android.util.Base64.decode(post.authorAvatarB64, android.util.Base64.DEFAULT)
-                                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                            } catch (e: Exception) { null }
-                                        }
-                                        if (bitmap != null) {
-                                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                                androidx.compose.foundation.Image(
-                                                    bitmap = bitmap,
-                                                    contentDescription = "Avatar".tr,
-                                                    modifier = Modifier.size(80.dp).clip(CircleShape),
-                                                    contentScale = ContentScale.Crop
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.height(16.dp))
+                    val userSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                    ModalBottomSheet(
+                        onDismissRequest = { showUserInfoDialog = false },
+                        sheetState = userSheetState,
+                        containerColor = SurfaceDark,
+                        dragHandle = { BottomSheetDefaults.DragHandle(color = TextMuted) }
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp)
+                                .padding(bottom = 32.dp)
+                        ) {
+                            Text("User Profile".tr, color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.padding(bottom = 12.dp))
+                            Box(modifier = Modifier.size(80.dp), contentAlignment = Alignment.Center) {
+                                if (post.authorAvatarB64 != null) {
+                                    val bitmap = remember(post.authorAvatarB64) {
+                                        try {
+                                            val bytes = android.util.Base64.decode(post.authorAvatarB64, android.util.Base64.DEFAULT)
+                                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                        } catch (e: Exception) { null }
+                                    }
+                                    if (bitmap != null) {
+                                        androidx.compose.foundation.Image(
+                                            bitmap = bitmap,
+                                            contentDescription = "Avatar".tr,
+                                            modifier = Modifier.size(80.dp).clip(CircleShape),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        Box(modifier = Modifier.size(80.dp).clip(CircleShape).background(PrimaryBlack), contentAlignment = Alignment.Center) {
+                                            Text(displayHandle.take(1).uppercase(), color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 28.sp)
                                         }
                                     }
-                                    
-                                    val tripcode = peer?.tripcode ?: discPeer?.tripcode ?: post.authorTripcode
-                                    val fullName = if (tripcode.isNotBlank()) "${displayHandle}.${tripcode}" else displayHandle
-                                    Text(if (isTrusted || isSelf) fullName else displayHandle, color = TextLight, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                                    
-                                    val bio = peer?.bio ?: discPeer?.bio
-                                    if (!bio.isNullOrBlank()) {
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        Text(bio, color = TextMuted, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                                } else {
+                                    Box(modifier = Modifier.size(80.dp).clip(CircleShape).background(PrimaryBlack), contentAlignment = Alignment.Center) {
+                                        Text(displayHandle.take(1).uppercase(), color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 28.sp)
                                     }
-                                    
-                                    if (isTrusted && peer?.isTemporary == true) {
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Box(
-                                            modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(TemporaryAmber.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
-                                        ) {
-                                            Text("Temporary Contact".tr, color = TemporaryAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        }
+                                }
 
-                                        val authorPosts by (viewModel?.meshPosts?.collectAsState(initial = emptyList()) ?: mutableStateOf(emptyList()))
-                                        val userPosts = authorPosts.filter { it.authorPublicKeyB64 == post.authorPublicKeyB64 }
-                                        if (userPosts.isNotEmpty()) {
-                                            Spacer(modifier = Modifier.height(16.dp))
-                                            Text("Creator Content".tr, color = TextLight, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            androidx.compose.foundation.lazy.LazyColumn(
-                                                modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp)
-                                            ) {
-                                                items(userPosts) { userPost ->
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .padding(vertical = 4.dp)
-                                                            .background(SurfaceDark.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                                                            .border(1.dp, PrimaryBlack, RoundedCornerShape(8.dp))
-                                                            .clickable {
-                                                                showUserInfoDialog = false
-                                                                onNavigateToFilter("Author:${post.authorPublicKeyB64}")
-                                                            }
-                                                            .padding(12.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = userPost.content.take(100).replace("\n", " ") + if (userPost.content.length > 100) "..." else "",
-                                                            color = TextLight,
-                                                            fontSize = 12.sp,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if (isTrusted) {
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Box(
-                                            modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(AccentGreen.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
-                                        ) {
-                                            Text("Connected Peer".tr, color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-
-                                    if (!isSelf && !isTrusted && targetOnion != null) {
-                                        Spacer(modifier = Modifier.height(24.dp))
-                                        Button(
-                                            onClick = { showConnectWarning = true },
-                                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
-                                        ) {
-                                            Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text("Connect".tr, fontWeight = FontWeight.Bold)
+                                if (isCreator && effectiveDonationUrl != null) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = AccentGreen,
+                                        border = BorderStroke(2.dp, SurfaceDark),
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = 4.dp, y = (-4).dp)
+                                            .size(26.dp)
+                                            .clickable { activeDonationUrl = effectiveDonationUrl }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text("$", color = PrimaryBlack, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                         }
                                     }
                                 }
-                            },
+                            }
+                            Spacer(modifier = Modifier.height(16.dp))
+                            
+                            val tripcode = peer?.tripcode ?: discPeer?.tripcode ?: post.authorTripcode
+                            val fullName = if (tripcode.isNotBlank()) "${displayHandle}.${tripcode}" else displayHandle
+                            Text(if (isTrusted || isSelf) fullName else displayHandle, color = TextLight, fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                            
+                            val bio = peer?.bio ?: discPeer?.bio
+                            if (!bio.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(bio, color = TextMuted, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                            }
+
+                            if (isCreator) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Creator Node".tr, color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    if (effectiveDonationUrl != null) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = AccentGreen.copy(alpha = 0.2f),
+                                            border = BorderStroke(1.dp, AccentGreen),
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clickable { activeDonationUrl = effectiveDonationUrl }
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text("$", color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeDonationUrl != null) {
+                                com.noslop.app.ui.ArticleWebViewDialog(
+                                    url = activeDonationUrl!!,
+                                    title = "${"Support".tr} $displayHandle",
+                                    onDismiss = { activeDonationUrl = null }
+                                )
+                            }
+
+                            if (isTrusted && peer?.isTemporary == true) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Box(
+                                    modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(TemporaryAmber.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Temporary Contact".tr, color = TemporaryAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            } else if (isTrusted) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Box(
+                                    modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(AccentGreen.copy(alpha = 0.2f)).padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Connected Peer".tr, color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            if (!isTrusted && !isSelf && targetOnion != null && targetOnion.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(PrimaryBlack)
+                                        .padding(12.dp)
+                                ) {
+                                    Text(
+                                        text = "ONION ADDRESS".tr,
+                                        color = TextMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.sp
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (targetOnion.length > 8) targetOnion.take(8) + "..." else targetOnion,
+                                        color = TextLight.copy(alpha = 0.7f),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            val authorPosts by (viewModel?.meshPosts?.collectAsState(initial = emptyList()) ?: mutableStateOf(emptyList()))
+                            val userPosts = remember(authorPosts, post.authorPublicKeyB64) {
+                                authorPosts.filter { it.authorPublicKeyB64 == post.authorPublicKeyB64 && !it.isOrphaned }
+                            }
+                            if (userPosts.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                PeerMeshContentList(
+                                    posts = userPosts,
+                                    onPostClick = { clickedPost ->
+                                        showUserInfoDialog = false
+                                        viewModel?.viewAuthorPosts(post.authorPublicKeyB64, clickedPost.id)
+                                    }
+                                )
+                            }
+
+
+                            if (!isSelf && !isTrusted && targetOnion != null) {
+                                Spacer(modifier = Modifier.height(24.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = { showConnectWarning = true },
+                                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Connect".tr, fontWeight = FontWeight.Bold)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            viewModel?.banNode(post.authorPublicKeyB64, displayHandle)
+                                            showUserInfoDialog = false
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed.copy(alpha = 0.2f), contentColor = DestructiveRed),
+                                        border = BorderStroke(1.dp, DestructiveRed),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Ban Node 🚫".tr, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            } else if (!isSelf) {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Button(
+                                    onClick = {
+                                        viewModel?.banNode(post.authorPublicKeyB64, displayHandle)
+                                        showUserInfoDialog = false
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed.copy(alpha = 0.2f), contentColor = DestructiveRed),
+                                    border = BorderStroke(1.dp, DestructiveRed),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Ban Node 🚫".tr, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(
+                                onClick = { showUserInfoDialog = false },
+                                colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark, contentColor = TextLight),
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Close".tr, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    if (showConnectWarning && targetOnion != null) {
+                        AlertDialog(
+                            onDismissRequest = { showConnectWarning = false },
+                            title = { Text("Connect to Unknown Node".tr, color = DestructiveRed, fontWeight = FontWeight.Bold) },
+                            text = { Text("You are about to request a connection with an unknown node on the mesh. This will expose your burnable onion address to them. Proceed with caution.".tr, color = TextLight) },
                             confirmButton = {
-                                TextButton(onClick = { showUserInfoDialog = false }) { Text("Close".tr, color = AccentGreen) }
+                                Button(
+                                    onClick = {
+                                        viewModel?.requestConnection(
+                                            handle = displayHandle,
+                                            publicKeyB64 = post.authorPublicKeyB64,
+                                            onionAddress = targetOnion,
+                                            encPublicKeyB64 = targetEncPub,
+                                            useBurnableIdentity = true
+                                        )
+                                        showConnectWarning = false
+                                        showUserInfoDialog = false
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = Color.White)
+                                ) {
+                                    Text("Connect".tr, fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showConnectWarning = false }) { Text("Cancel".tr, color = TextMuted) }
                             },
                             containerColor = SurfaceDark
                         )
-
-                        if (showConnectWarning && targetOnion != null) {
-                            AlertDialog(
-                                onDismissRequest = { showConnectWarning = false },
-                                title = { Text("Connect to Unknown Node".tr, color = DestructiveRed, fontWeight = FontWeight.Bold) },
-                                text = { Text("You are about to request a connection with an unknown node on the mesh. This will expose your burnable onion address to them. Proceed with caution.".tr, color = TextLight) },
-                                confirmButton = {
-                                    Button(
-                                        onClick = {
-                                            viewModel?.requestConnection(
-                                                handle = displayHandle,
-                                                publicKeyB64 = post.authorPublicKeyB64,
-                                                onionAddress = targetOnion,
-                                                encPublicKeyB64 = targetEncPub,
-                                                useBurnableIdentity = true
-                                            )
-                                            showConnectWarning = false
-                                            showUserInfoDialog = false
-                                            Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Connection request sent via burnable identity"), Toast.LENGTH_SHORT).show()
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = Color.White)
-                                    ) {
-                                        Text("Connect".tr, fontWeight = FontWeight.Bold)
-                                    }
-                                },
-                                dismissButton = {
-                                    TextButton(onClick = { showConnectWarning = false }) { Text("Cancel".tr, color = TextMuted) }
-                                },
-                                containerColor = SurfaceDark
-                            )
-                        }
                     }
-                    
-                    if (post.content.isNotBlank() && !isArticle) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        var isExpanded by remember(post.id) { mutableStateOf(false) }
-                        val annotatedContent = remember(post.content) { com.noslop.app.util.MarkdownUtils.parseMarkdown(post.content) }
-                        val isLongText = post.content.lines().size > 2 || post.content.length > 120
-                        val textScrollState = androidx.compose.foundation.rememberScrollState()
+                }
+                
+                if (post.content.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    var isExpanded by remember(post.id) { mutableStateOf(false) }
+                    val annotatedContent = remember(post.content) { com.noslop.app.util.MarkdownUtils.parseMarkdown(post.content) }
+                    val isLongText = post.content.lines().size > 2 || post.content.length > 120
+                    val textScrollState = androidx.compose.foundation.rememberScrollState()
 
-                        Column(
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (isExpanded) {
+                                    Modifier
+                                        .heightIn(max = 240.dp)
+                                        .background(Color.Black.copy(alpha = 0.65f), shape = RoundedCornerShape(8.dp))
+                                        .padding(8.dp)
+                                        .clickable { isExpanded = false }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                    ) {
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .then(
-                                    if (isExpanded) {
-                                        Modifier
-                                            .heightIn(max = 240.dp)
-                                            .background(Color.Black.copy(alpha = 0.65f), shape = RoundedCornerShape(8.dp))
-                                            .padding(8.dp)
-                                            .clickable { isExpanded = false }
-                                    } else {
-                                        Modifier
-                                    }
-                                )
+                                .weight(1f, fill = false)
+                                .then(if (isExpanded) Modifier.verticalScroll(textScrollState) else Modifier)
                         ) {
-                            Box(
+                            Text(
+                                text = annotatedContent,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextLight,
+                                maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                overflow = if (isExpanded) androidx.compose.ui.text.style.TextOverflow.Clip else androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (isLongText) {
+                            Text(
+                                text = if (isExpanded) "show less ▲".tr else "read more... ▼".tr,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
+                                color = AccentGreen,
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f, fill = false)
-                                    .then(if (isExpanded) Modifier.verticalScroll(textScrollState) else Modifier)
-                            ) {
-                                Text(
-                                    text = annotatedContent,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextLight,
-                                    maxLines = if (isExpanded) Int.MAX_VALUE else 2,
-                                    overflow = if (isExpanded) androidx.compose.ui.text.style.TextOverflow.Clip else androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            if (isLongText) {
-                                Text(
-                                    text = if (isExpanded) "show less ▲".tr else "read more... ▼".tr,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
-                                    color = AccentGreen,
-                                    modifier = Modifier
-                                        .clickable { isExpanded = !isExpanded }
-                                        .padding(top = 4.dp, bottom = 4.dp)
-                                )
-                            }
+                                    .clickable { isExpanded = !isExpanded }
+                                    .padding(top = 4.dp, bottom = 4.dp)
+                            )
                         }
                     }
                 }
@@ -1014,7 +1223,8 @@ fun FullScreenMeshCardV2(
                 netScore = upvotes - downvotes,
                 isBlocked = isHardBlocked,
                 isFlagged = isSoftBlocked,
-                onDelete = if (post.authorPublicKeyB64 == myPubKey) { { showDeleteConfirm = true } } else null,
+                onEdit = if (isMyPost && onEditPost != null) { { onEditPost(post) } } else null,
+                onDelete = if (isMyPost) { { showDeleteConfirm = true } } else null,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .graphicsLayer { 
@@ -1063,5 +1273,39 @@ fun FullScreenMeshCardV2(
                 containerColor = SurfaceDark
             )
         }
+    }
+}
+
+/** D08/D10: marks mesh media whose file can't be checked against what the author signed. */
+@Composable
+private fun UnverifiedMediaChip() {
+    var showInfo by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(TemporaryAmber.copy(alpha = 0.2f))
+            .clickable { showInfo = true }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.Warning, contentDescription = null, tint = TemporaryAmber, modifier = Modifier.size(12.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        Text("Unverified media".tr, color = TemporaryAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+    }
+    if (showInfo) {
+        AlertDialog(
+            onDismissRequest = { showInfo = false },
+            containerColor = SurfaceDark,
+            title = { Text("Unverified media".tr, color = TextLight, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "The author's signature on this post does not cover its media file, so the downloaded file cannot be checked against what they posted. It may have been replaced on the way.".tr,
+                    color = TextMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showInfo = false }) { Text("OK".tr, color = AccentGreen) }
+            }
+        )
     }
 }

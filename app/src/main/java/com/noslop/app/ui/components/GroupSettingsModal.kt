@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -112,7 +113,8 @@ fun GroupSettingsModal(
     allPeers: List<Peer>,
     myPubKey: String?,
     myHandle: String? = null,
-    onUpdateGroup: (title: String, description: String?, avatarB64: String?, allowInvites: Boolean, allowSelfRemove: Boolean, members: List<String>) -> Unit,
+    myBurnablePubKey: String? = null,
+    onUpdateGroup: (title: String, description: String?, avatarB64: String?, allowInvites: Boolean, allowSelfRemove: Boolean, members: List<String>, bannedMembers: List<String>) -> Unit,
     onLeaveGroup: () -> Unit,
     onDeleteGroup: () -> Unit,
     onResendInvites: (() -> Unit)? = null,
@@ -136,15 +138,16 @@ fun GroupSettingsModal(
 
     val currentMembers: List<String> = remember(group.membersJson) {
         try {
-            com.google.gson.Gson().fromJson(group.membersJson, Array<String>::class.java).toList()
+            com.noslop.app.util.Json.gson.fromJson(group.membersJson, Array<String>::class.java).toList()
         } catch (e: Exception) { emptyList() }
     }
     var membersList by remember { mutableStateOf(currentMembers) }
+    var bannedMembersList by remember { mutableStateOf(group.getBannedMembers()) }
     var showAddMemberDialog by remember { mutableStateOf(false) }
     var showLeaveConfirmDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
-    val isAdmin = myPubKey == group.adminPublicKeyB64
+    val isAdmin = myPubKey == group.adminPublicKeyB64 || (myBurnablePubKey != null && myBurnablePubKey == group.adminPublicKeyB64)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -295,7 +298,7 @@ fun GroupSettingsModal(
                                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Resend Invites".tr, tint = AccentGreen, modifier = Modifier.size(18.dp))
                             }
                         }
-                        if (isAdmin || allowInvites) {
+                        if (isAdmin || (group.allowMemberInvites && allowInvites)) {
                             IconButton(onClick = { showAddMemberDialog = true }) {
                                 Icon(Icons.Default.PersonAdd, contentDescription = "Add Member".tr, tint = AccentGreen)
                             }
@@ -307,7 +310,7 @@ fun GroupSettingsModal(
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     membersList.forEach { memberPub ->
-                        val isMe = memberPub == myPubKey
+                        val isMe = memberPub == myPubKey || memberPub == myBurnablePubKey
                         val peer = allPeers.find { it.publicKeyB64 == memberPub }
                         val handleFromGroup = memberHandlesMap[memberPub]
                         val name = when {
@@ -331,8 +334,40 @@ fun GroupSettingsModal(
                                 }
                             }
                             if (isAdmin && !isMemberAdmin) {
-                                IconButton(onClick = { membersList = membersList - memberPub }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Remove".tr, tint = DestructiveRed, modifier = Modifier.size(18.dp))
+                                Row {
+                                    IconButton(onClick = {
+                                        bannedMembersList = (bannedMembersList + memberPub).distinct()
+                                        membersList = membersList - memberPub
+                                    }) {
+                                        Text("🚫", fontSize = 14.sp)
+                                    }
+                                    IconButton(onClick = { membersList = membersList - memberPub }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Remove".tr, tint = DestructiveRed, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (bannedMembersList.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text("Banned Members ({count}) 🚫".tr.replace("{count}", bannedMembersList.size.toString()), color = DestructiveRed, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        bannedMembersList.forEach { bannedPub ->
+                            val peer = allPeers.find { it.publicKeyB64 == bannedPub }
+                            val name = peer?.handle ?: memberHandlesMap[bannedPub] ?: (bannedPub.take(8) + "...")
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(PrimaryBlack.copy(alpha = 0.5f)).padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(name, color = TextMuted, fontSize = 12.sp)
+                                if (isAdmin) {
+                                    TextButton(onClick = { bannedMembersList = bannedMembersList - bannedPub }) {
+                                        Text("Unban".tr, color = AccentGreen, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -362,10 +397,54 @@ fun GroupSettingsModal(
             }
         },
         confirmButton = {
+            var showOpenGroupWarning by remember { mutableStateOf(false) }
+
+            if (showOpenGroupWarning) {
+                AlertDialog(
+                    onDismissRequest = { showOpenGroupWarning = false },
+                    containerColor = SurfaceDark,
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Warning, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(24.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Open Group Warning".tr, color = TextLight, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    text = {
+                        Text(
+                            "Allowing members to invite peers will open this group across the mesh network, enabling anyone in the group to add new members. Members can still choose 'Friends Only' messaging to keep their messages private to direct contacts, and as the admin you can always remove any member at any time. Do you want to proceed?".tr,
+                            color = TextLight,
+                            fontSize = 14.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showOpenGroupWarning = false
+                                onUpdateGroup(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, membersList, bannedMembersList)
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                        ) {
+                            Text("Enable & Save".tr, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showOpenGroupWarning = false }) {
+                            Text("Review Settings".tr, color = TextMuted)
+                        }
+                    }
+                )
+            }
+
             Button(
                 onClick = {
-                    onUpdateGroup(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, membersList)
-                    onDismiss()
+                    if (isAdmin && allowInvites && !group.allowMemberInvites) {
+                        showOpenGroupWarning = true
+                    } else {
+                        onUpdateGroup(title, description.ifBlank { null }, avatarB64.ifBlank { null }, allowInvites, allowSelfRemove, membersList, bannedMembersList)
+                        onDismiss()
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
             ) {
@@ -424,7 +503,15 @@ fun GroupSettingsModal(
     }
 
     if (showAddMemberDialog) {
-        val availablePeers = allPeers.filter { it.isTrusted && !membersList.contains(it.publicKeyB64) }
+        val canMembersInvite = if (isAdmin) allowInvites else group.allowMemberInvites
+        val availablePeers = allPeers.filter { p ->
+            val isEligible = if (canMembersInvite) {
+                (p.isTrusted || p.isTemporary || p.isCreator || p.isDiscoverable)
+            } else {
+                p.isTrusted && !p.isTemporary
+            }
+            isEligible && p.onionAddress.isNotBlank() && !membersList.contains(p.publicKeyB64)
+        }
         AlertDialog(
             onDismissRequest = { showAddMemberDialog = false },
             containerColor = SurfaceDark,
@@ -433,19 +520,30 @@ fun GroupSettingsModal(
                 if (availablePeers.isEmpty()) {
                     Text("No additional contacts to invite.".tr, color = TextMuted)
                 } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
+                    LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
                         items(availablePeers) { p ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
                                     .clickable {
                                         membersList = membersList + p.publicKeyB64
                                         showAddMemberDialog = false
                                     }
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(p.handle, color = TextLight, fontWeight = FontWeight.Bold)
+                                if (p.isCreator) {
+                                    Box(modifier = Modifier.background(AccentGreen.copy(alpha = 0.2f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                        Text("Creator".tr, color = AccentGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else if (p.isTemporary) {
+                                    Box(modifier = Modifier.background(TemporaryAmber.copy(alpha = 0.2f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                        Text("Temporary".tr, color = TemporaryAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
                     }

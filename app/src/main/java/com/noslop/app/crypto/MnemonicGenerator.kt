@@ -258,12 +258,50 @@ object MnemonicGenerator {
         Logger.info(TAG, "Deriving seed from mnemonic...")
         
         val saltBytes = "mnemonic$salt".toByteArray(Charsets.UTF_8)
-        val spec = PBEKeySpec(mnemonic.toCharArray(), saltBytes, 2048, 512)
-        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
-        val seed = skf.generateSecret(spec).encoded
+        // C14: Bouncy Castle lightweight implementation ensures PBKDF2-HMAC-SHA512 works on API 24-25
+        val seed = try {
+            val gen = org.bouncycastle.crypto.generators.PKCS5S2ParametersGenerator(
+                org.bouncycastle.crypto.digests.SHA512Digest()
+            )
+            gen.init(mnemonic.toByteArray(Charsets.UTF_8), saltBytes, 2048)
+            (gen.generateDerivedParameters(512) as org.bouncycastle.crypto.params.KeyParameter).key
+        } catch (_: Exception) {
+            val spec = PBEKeySpec(mnemonic.toCharArray(), saltBytes, 2048, 512)
+            val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
+            skf.generateSecret(spec).encoded
+        }
         
         Logger.info(TAG, "Seed derivation complete in ${System.currentTimeMillis() - startTime}ms")
         return seed
+    }
+
+    /**
+     * R5: the canonical form of a Word Cloud as typed: trimmed, lower case, single spaces. Generated
+     * phrases are already in this form; keyboards add capitals (first word), trailing spaces and
+     * line breaks. New backups are encrypted under this form (BackupManager.exportData).
+     */
+    fun normalize(mnemonic: String): String =
+        mnemonic.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+    /**
+     * R5: the forms of [entered] a backup may have been encrypted under. Until this round the export
+     * used the Word Cloud exactly as typed, so an archive made with an auto-capitalised first word or
+     * a trailing space only opens with that exact string. The canonical form comes first.
+     */
+    fun restoreCandidates(entered: String): List<String> {
+        val norm = normalize(entered)
+        val capitalised = norm.replaceFirstChar { it.uppercase() }
+        val trimmed = entered.trim()
+        return listOf(
+            norm,
+            entered,
+            trimmed,
+            capitalised,
+            "$norm ",
+            "$capitalised ",
+            "$norm\n",
+            trimmed.lowercase()
+        ).filter { it.isNotBlank() }.distinct()
     }
 
     /**

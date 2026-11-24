@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.TabRowDefaults
@@ -29,6 +30,7 @@ import com.noslop.app.util.tr // Added translation extension
 import com.noslop.app.util.UpdateManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
@@ -37,13 +39,33 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
     val mediaSettings by viewModel.mediaSettings.collectAsState()
     val isEncryptionActive by viewModel.isEncryptionActive.collectAsState()
     val updateInfo by viewModel.updateInfo.collectAsState()
+    val savedUpdate by viewModel.savedUpdate.collectAsState()
+    val readyUpdate = savedUpdate?.takeIf { com.noslop.app.util.UpdatePolicy.isReadyToInstall(it.version, updateInfo?.latestVersion) }
     val hubDeploymentStatus by viewModel.hubDeploymentStatus.collectAsState()
     val context = LocalContext.current
+    val startUpdate = rememberUpdateStarter()
 
     var selectedSettingsScreen by remember { mutableStateOf(0) }
-    var selectedTabIndex by remember { mutableStateOf(0) }
     val isCreatorEnabled by viewModel.isCreatorEnabled.collectAsState()
-    val tabTitles = if (isCreatorEnabled) listOf("General".tr, "Network".tr, "Content".tr, "System".tr, "Studio".tr) else listOf("General".tr, "Network".tr, "Content".tr, "System".tr)
+    // D10e: tabs are chosen by name, not position, so Studio can sit before System and a tab that
+    // disappears (Studio when creator mode is turned off) falls back to General.
+    var selectedTab by remember { mutableStateOf("general") }
+    val tabKeys = if (isCreatorEnabled) {
+        listOf("general", "network", "content", "studio", "system")
+    } else {
+        listOf("general", "network", "content", "system")
+    }
+    val tabTitles = tabKeys.map { key ->
+        when (key) {
+            "general" -> "General".tr
+            "network" -> "Network".tr
+            "content" -> "Content".tr
+            "studio" -> "Studio".tr
+            else -> "System".tr
+        }
+    }
+    val currentTab = if (selectedTab in tabKeys) selectedTab else "general"
+    val selectedTabIndex = tabKeys.indexOf(currentTab)
     var showDonationModal by remember { mutableStateOf(false) }
     var showAboutModal by remember { mutableStateOf(false) }
 
@@ -94,7 +116,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                 tabTitles.forEachIndexed { index, title ->
                     Tab(
                         selected = selectedTabIndex == index,
-                        onClick = { selectedTabIndex = index },
+                        onClick = { selectedTab = tabKeys[index] },
                         text = { Text(title, fontWeight = FontWeight.Bold) },
                         selectedContentColor = AccentGreen,
                         unselectedContentColor = TextMuted
@@ -103,7 +125,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
             }
 
             LazyColumn(modifier = Modifier.weight(1f)) {
-                if (selectedTabIndex == 0) {
+                if (currentTab == "general") {
                 if (updateInfo != null) {
                     item {
                         Card(
@@ -116,7 +138,11 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = DestructiveRed)
                                     Spacer(modifier = Modifier.width(16.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("Update Available".tr, fontWeight = FontWeight.Bold, color = TextLight)
+                                        Text(
+                                            if (readyUpdate != null) "Update Ready to Install".tr else "Update Available".tr,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextLight
+                                        )
                                         Text(
                                             "Version {latest} is out (you have {current}).".tr
                                                 .replace("{latest}", updateInfo!!.latestVersion)
@@ -128,28 +154,35 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                 }
                                 Spacer(modifier = Modifier.height(12.dp))
                                 
-                                val canInstall = UpdateManager.canInstallPackages(context)
+                                // NOSLOP_SAVE_TO_DOWNLOADS_V1: NoSlop downloads and verifies the update,
+                                // then saves it to Download; the user installs it from their Files app.
+                                readyUpdate?.let { ready ->
+                                    if (ready.checksumVerified) {
+                                        com.noslop.app.ui.components.UpdateChecksumBadge()
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                    }
+                                    com.noslop.app.ui.components.UpdateReadyMessage(ready)
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                }
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                    if (!canInstall) {
+                                    if (readyUpdate == null) {
                                         Button(
-                                            onClick = { UpdateManager.requestInstallPermission(context) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark),
-                                            modifier = Modifier.padding(end = 8.dp)
-                                        ) {
-                                            Text("Give Permission".tr, color = TextLight)
-                                        }
-                                        Button(
-                                            onClick = { UpdateManager.startDownload(context, updateInfo!!.downloadUrl, updateInfo!!.latestVersion, force = true, expectedSha256 = updateInfo!!.expectedSha256) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed)
-                                        ) {
-                                            Text("Just Download APK".tr, color = TextLight)
-                                        }
-                                    } else {
-                                        Button(
-                                            onClick = { UpdateManager.startDownload(context, updateInfo!!.downloadUrl, updateInfo!!.latestVersion, force = false, expectedSha256 = updateInfo!!.expectedSha256) },
+                                            onClick = { startUpdate(updateInfo!!) },
                                             colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed)
                                         ) {
                                             Text("Download Update".tr, color = TextLight)
+                                        }
+                                    } else {
+                                        TextButton(onClick = { startUpdate(updateInfo!!) }) {
+                                            Text("Download Again".tr, color = TextLight)
+                                        }
+                                        if (UpdateManager.canOpenDownloads) {
+                                            Button(
+                                                onClick = { UpdateManager.openDownloads(context) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                                            ) {
+                                                Text("Open Downloads".tr, fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
                                 }
@@ -193,7 +226,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                 }
 
                 }
-                if (selectedTabIndex == 1) {
+                if (currentTab == "network") {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
@@ -373,20 +406,31 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     containerColor = SurfaceDark,
                                     title = { Text("Enable Background Mesh?".tr, color = TextLight, fontWeight = FontWeight.Bold) },
                                     text = { 
+                                        // NOSLOP_HUB_BUILD_SWITCH_V1 — recommend a HUB only when this build has one.
                                         Text(
-                                            "Running NoSlop permanently in the background will drain your battery and use extra data to keep the mesh network alive. We strongly recommend deploying a HAI-Net Home HUB instead, which handles this 24/7 without draining your phone.".tr,
+                                            if (com.noslop.app.HubFeature.enabled) "Running NoSlop permanently in the background will drain your battery and use extra data to keep the mesh network alive. We strongly recommend deploying a HAI-Net Home HUB instead, which handles this 24/7 without draining your phone.".tr
+                                            else "Running NoSlop permanently in the background will drain your battery and use extra data to keep the mesh network alive.".tr,
                                             color = TextMuted
                                         ) 
                                     },
                                     confirmButton = {
-                                        Button(
-                                            onClick = {
+                                        if (com.noslop.app.HubFeature.enabled) {
+                                            Button(
+                                                onClick = {
+                                                    showForegroundWarning = false
+                                                    onNavigateToHubs()
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                                            ) {
+                                                Text("Deploy HUB".tr, fontWeight = FontWeight.Bold)
+                                            }
+                                        } else {
+                                            TextButton(onClick = {
                                                 showForegroundWarning = false
-                                                onNavigateToHubs()
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
-                                        ) {
-                                            Text("Deploy HUB".tr, fontWeight = FontWeight.Bold)
+                                                viewModel.setForegroundServiceEnabled(true)
+                                            }) {
+                                                Text("Enable Anyway".tr, color = DestructiveRed)
+                                            }
                                         }
                                     },
                                     dismissButton = {
@@ -394,11 +438,13 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                             TextButton(onClick = { showForegroundWarning = false }) {
                                                 Text("Cancel".tr, color = TextMuted)
                                             }
-                                            TextButton(onClick = { 
-                                                showForegroundWarning = false
-                                                viewModel.setForegroundServiceEnabled(true)
-                                            }) {
-                                                Text("Enable Anyway".tr, color = DestructiveRed)
+                                            if (com.noslop.app.HubFeature.enabled) {
+                                                TextButton(onClick = {
+                                                    showForegroundWarning = false
+                                                    viewModel.setForegroundServiceEnabled(true)
+                                                }) {
+                                                    Text("Enable Anyway".tr, color = DestructiveRed)
+                                                }
                                             }
                                         }
                                     }
@@ -439,7 +485,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                 }
 
                 }
-                if (selectedTabIndex == 0) {
+                if (currentTab == "general") {
                 item {
                     Text(
                         text = "ACCOUNT & PREFERENCES".tr,
@@ -466,14 +512,14 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Text("Edit Profile".tr, fontWeight = FontWeight.Bold, color = TextLight)
                                 }
-                                Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
                             }
 
                             HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
 
                             // APP LANGUAGE SELECTOR
                             val appLanguage by viewModel.appLanguage.collectAsState()
-                            val availableLanguages = listOf("en" to "English", "hu" to "Magyar")
+                            val availableLanguages = com.noslop.app.util.LanguageManager.supportedLanguages
                             var expandedLang by remember { mutableStateOf(false) }
                             
                             Row(
@@ -521,6 +567,21 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
 
                             HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
 
+                            // NOSLOP_SCREEN_SECURITY_V1
+                            com.noslop.app.ui.components.ScreenSecuritySetting()
+
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+
+                            // NOSLOP_DB_ENCRYPTION_V1
+                            com.noslop.app.ui.components.DbEncryptionSetting()
+
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+
+                            // NOSLOP_MEDIA_ENCRYPTION_V1
+                            com.noslop.app.ui.components.MediaEncryptionSetting()
+
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+
                             // SEND CHAT ON ENTER
                             val isSendOnEnterEnabled by viewModel.isSendOnEnterEnabled.collectAsState()
                             Row(
@@ -554,6 +615,13 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                             val notificationSettings by viewModel.notificationSettings.collectAsState()
                             
                             Text("Notifications".tr, color = AccentGreen, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
+
+                            // NOSLOP_PHONE_NOTIFICATIONS_V1 — the phone's notification shade, above the in-app choices.
+                            com.noslop.app.ui.components.PhoneNotificationsSetting(
+                                enabled = notificationSettings.phone,
+                                onEnabledChange = { viewModel.updateNotificationSettings(notificationSettings.copy(phone = it)) }
+                            )
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 4.dp))
                             
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -637,7 +705,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                 }
 
                 }
-                if (selectedTabIndex == 2) {
+                if (currentTab == "content") {
                 item {
                     Text(
                         text = "MEDIA & PRIVACY".tr,
@@ -902,7 +970,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                     }
 
                 }
-                if (selectedTabIndex == 1) {
+                if (currentTab == "network") {
                 item {
                     Text(
                         text = "MESH DISCOVERABILITY".tr,
@@ -943,58 +1011,196 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     )
                                 )
                             }
-                            
-                            if (isDiscoverableEnabled) {
-                                HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
-                                
-                                val isCreatorEnabled by viewModel.isCreatorEnabled.collectAsState()
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                        Text("Creator Node".tr, fontWeight = FontWeight.Bold, color = TextLight)
-                                        Text(
-                                            "Automatically accept connections and lock your media from being purged by auto-cleanup.".tr,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = TextMuted
-                                        )
-                                    }
-                                    Switch(
-                                        checked = isCreatorEnabled,
-                                        onCheckedChange = { viewModel.setCreatorEnabled(it) },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = PrimaryBlack,
-                                            checkedTrackColor = AccentGreen,
-                                            uncheckedThumbColor = TextMuted,
-                                            uncheckedTrackColor = SurfaceDark
-                                        )
-                                    )
-                                }
 
-                                if (isCreatorEnabled) {
-                                    val creatorFundMeLink by viewModel.creatorFundMeLink.collectAsState()
-                                    OutlinedTextField(
-                                        value = creatorFundMeLink,
-                                        onValueChange = { viewModel.setCreatorFundMeLink(it) },
-                                        label = { Text("Donation Link (Optional)".tr) },
-                                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = AccentGreen,
-                                            unfocusedBorderColor = BorderSubtle,
-                                            focusedTextColor = TextLight,
-                                            unfocusedTextColor = TextLight
-                                        )
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+
+                            val isCreatorEnabled by viewModel.isCreatorEnabled.collectAsState()
+                            var showCreatorDisableWarning by remember { mutableStateOf(false) }
+
+                            if (showCreatorDisableWarning) {
+                                AlertDialog(
+                                    onDismissRequest = { showCreatorDisableWarning = false },
+                                    containerColor = SurfaceDark,
+                                    title = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Warning, contentDescription = null, tint = DestructiveRed, modifier = Modifier.size(24.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("Disable Creator Mode?".tr, color = TextLight, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    text = {
+                                        Column {
+                                            Text(
+                                                "Disabling Creator Mode will disconnect your severable Creator ID. Any peers or followers who connected to your node using your Creator ID will permanently lose connection with you. Are you sure you want to proceed?".tr,
+                                                color = TextMuted
+                                            )
+                                            // D10d: point to the backup before the identity is gone for good.
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                "Back up your creator identity first (Studio, Back Up Creator Identity) if you may want it back. Without a backup it cannot be restored.".tr,
+                                                color = DestructiveRed,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                showCreatorDisableWarning = false
+                                                viewModel.setCreatorEnabled(false)
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = Color.White)
+                                        ) {
+                                            Text("Disable Creator Mode".tr, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showCreatorDisableWarning = false }) {
+                                            Text("Keep Active".tr, color = AccentGreen)
+                                        }
+                                    }
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                    Text("Creator Node".tr, fontWeight = FontWeight.Bold, color = TextLight)
+                                    Text(
+                                        "Automatically accept connections and lock your media from being purged by auto-cleanup.".tr,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextMuted
                                     )
                                 }
+                                Switch(
+                                    checked = isCreatorEnabled,
+                                    onCheckedChange = {
+                                        if (!it) {
+                                            showCreatorDisableWarning = true
+                                        } else {
+                                            viewModel.setCreatorEnabled(true)
+                                        }
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PrimaryBlack,
+                                        checkedTrackColor = AccentGreen,
+                                        uncheckedThumbColor = TextMuted,
+                                        uncheckedTrackColor = SurfaceDark
+                                    )
+                                )
+                            }
+
+                            // D10d: restore a creator identity file (a backup, or one moved from another device).
+                            var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+                            var restorePassphrase by remember { mutableStateOf<String?>(null) }
+                            var showRestorePassphrase by remember { mutableStateOf(false) }
+                            var showReplaceConfirm by remember { mutableStateOf(false) }
+                            var isRestoringCreator by remember { mutableStateOf(false) }
+                            var restoredCreator by remember { mutableStateOf<com.noslop.app.data.CreatorRestoreResult.Restored?>(null) }
+                            val restoreCreatorLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                                if (uri != null) {
+                                    pendingRestoreUri = uri
+                                    showRestorePassphrase = true
+                                }
+                            }
+                            fun runCreatorRestore(replaceExisting: Boolean) {
+                                val uri = pendingRestoreUri ?: return
+                                val passphrase = restorePassphrase ?: return
+                                isRestoringCreator = true
+                                viewModel.restoreCreatorIdentityFromUri(context, passphrase, uri, replaceExisting) { result ->
+                                    isRestoringCreator = false
+                                    when (result) {
+                                        is com.noslop.app.data.CreatorRestoreResult.Restored -> {
+                                            restoredCreator = result
+                                            pendingRestoreUri = null
+                                            restorePassphrase = null
+                                        }
+                                        com.noslop.app.data.CreatorRestoreResult.ConfirmReplace -> showReplaceConfirm = true
+                                        is com.noslop.app.data.CreatorRestoreResult.Failed -> {
+                                            pendingRestoreUri = null
+                                            restorePassphrase = null
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                com.noslop.app.util.LanguageManager.translate("Creator identity not restored: {reason}").replace("{reason}", result.reason),
+                                                android.widget.Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            }
+                            if (showRestorePassphrase) {
+                                CreatorPassphraseDialog(
+                                    title = "Restore Creator Identity".tr,
+                                    message = "Enter the passphrase the file was saved with. This device becomes the creator: it gets the creator keys, Studio profile, followers, posts and media.".tr,
+                                    confirmTwice = false,
+                                    confirmLabel = "Restore".tr,
+                                    onConfirm = { passphrase ->
+                                        showRestorePassphrase = false
+                                        restorePassphrase = passphrase
+                                        runCreatorRestore(replaceExisting = false)
+                                    },
+                                    onDismiss = {
+                                        showRestorePassphrase = false
+                                        pendingRestoreUri = null
+                                    }
+                                )
+                            }
+                            if (showReplaceConfirm) {
+                                CreatorReplaceConfirmDialog(
+                                    onReplace = {
+                                        showReplaceConfirm = false
+                                        runCreatorRestore(replaceExisting = true)
+                                    },
+                                    onDismiss = {
+                                        showReplaceConfirm = false
+                                        pendingRestoreUri = null
+                                        restorePassphrase = null
+                                    }
+                                )
+                            }
+                            restoredCreator?.let { restored ->
+                                CreatorRestoreResultDialog(result = restored, onDismiss = { restoredCreator = null })
+                            }
+                            OutlinedButton(
+                                onClick = { restoreCreatorLauncher.launch(arrayOf("*/*")) },
+                                enabled = !isRestoringCreator,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen),
+                                border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.6f)),
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                            ) {
+                                Text(if (isRestoringCreator) "Restoring creator identity...".tr else "Restore Creator Identity".tr)
+                            }
+                            Text(
+                                "Bring a creator identity to this device from a backup file or from another device.".tr,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                            )
+
+                            if (isCreatorEnabled) {
+                                val creatorFundMeLink by viewModel.creatorFundMeLink.collectAsState()
+                                OutlinedTextField(
+                                    value = creatorFundMeLink,
+                                    onValueChange = { viewModel.setCreatorFundMeLink(it) },
+                                    label = { Text("Donation Link (Optional)".tr) },
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = AccentGreen,
+                                        unfocusedBorderColor = BorderSubtle,
+                                        focusedTextColor = TextLight,
+                                        unfocusedTextColor = TextLight
+                                    )
+                                )
                             }
                         }
                     }
                 }
                 }
 
-                if (selectedTabIndex == 2) {
+                if (currentTab == "content") {
                 item {
                     Text(
                         text = "CONTENT AGGREGATOR".tr,
@@ -1048,7 +1254,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Text("Filtering & Content Mix".tr, fontWeight = FontWeight.Bold, color = TextLight)
                                 }
-                                Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
                             }
                             
                             HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
@@ -1063,7 +1269,111 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Text("API Keys".tr, fontWeight = FontWeight.Bold, color = TextLight)
                                 }
-                                Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                            }
+                        }
+                    }
+
+                    // --- Break / Exit Reminders Section ---
+                    Text(
+                        text = "WELLBEING & LIMITS".tr,
+                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 2.sp),
+                        color = TextMuted,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                        border = BorderStroke(1.dp, BorderSubtle)
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            val breakEnabled by viewModel.breakReminderEnabled.collectAsState()
+                            val breakMode by viewModel.breakReminderMode.collectAsState()
+                            val breakSlides by viewModel.breakReminderIntervalSlides.collectAsState()
+                            val breakMinutes by viewModel.breakReminderIntervalMinutes.collectAsState()
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                    Text("Break & Exit Reminders".tr, fontWeight = FontWeight.Bold, color = TextLight)
+                                    Text(
+                                        "Gentle prompts to step away and exit under your complete control.".tr,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextMuted
+                                    )
+                                }
+                                Switch(
+                                    checked = breakEnabled,
+                                    onCheckedChange = { viewModel.setBreakReminderEnabled(it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PrimaryBlack,
+                                        checkedTrackColor = AccentGreen,
+                                        uncheckedThumbColor = TextMuted,
+                                        uncheckedTrackColor = SurfaceDark
+                                    )
+                                )
+                            }
+
+                            if (breakEnabled) {
+                                HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+                                Text("Trigger Type".tr, color = TextLight, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = breakMode == "slides",
+                                        onClick = { viewModel.setBreakReminderMode("slides") },
+                                        label = { Text("By Slides Viewed".tr) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentGreen,
+                                            selectedLabelColor = PrimaryBlack,
+                                            labelColor = TextMuted
+                                        )
+                                    )
+                                    FilterChip(
+                                        selected = breakMode == "time",
+                                        onClick = { viewModel.setBreakReminderMode("time") },
+                                        label = { Text("By Time Spent".tr) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentGreen,
+                                            selectedLabelColor = PrimaryBlack,
+                                            labelColor = TextMuted
+                                        )
+                                    )
+                                }
+
+                                if (breakMode == "slides") {
+                                    Text(
+                                        text = "Remind every: {count} slides".tr.replace("{count}", breakSlides.toString()),
+                                        color = TextLight,
+                                        fontSize = 13.sp
+                                    )
+                                    Slider(
+                                        value = breakSlides.toFloat(),
+                                        onValueChange = { viewModel.setBreakReminderIntervalSlides(it.toInt()) },
+                                        valueRange = 10f..100f,
+                                        steps = 8,
+                                        colors = SliderDefaults.colors(thumbColor = AccentGreen, activeTrackColor = AccentGreen)
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Remind every: {minutes} minutes".tr.replace("{minutes}", breakMinutes.toString()),
+                                        color = TextLight,
+                                        fontSize = 13.sp
+                                    )
+                                    Slider(
+                                        value = breakMinutes.toFloat(),
+                                        onValueChange = { viewModel.setBreakReminderIntervalMinutes(it.toInt()) },
+                                        valueRange = 5f..60f,
+                                        steps = 10,
+                                        colors = SliderDefaults.colors(thumbColor = AccentGreen, activeTrackColor = AccentGreen)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1071,7 +1381,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
 
 
                 }
-                if (selectedTabIndex == 1) {
+                if (currentTab == "network") {
                 if (!hubDeploymentStatus.isNullOrBlank()) {
                     item {
                         Text(
@@ -1129,13 +1439,37 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                         Text("Unlink this device from your active Hub".tr, style = MaterialTheme.typography.bodySmall, color = TextMuted)
                                     }
                                 }
-                                Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
+                            }
+
+                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        com.noslop.app.net.SshDeployer.clearPinnedHostKey(null)
+                                        android.widget.Toast.makeText(context, com.noslop.app.util.LanguageManager.translate("Pinned SSH host keys cleared"), android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.KeyOff, contentDescription = null, tint = TextMuted)
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column {
+                                        Text("Clear Pinned SSH Host Key".tr, fontWeight = FontWeight.Bold, color = TextLight)
+                                        Text("Reset pinned fingerprint to allow connecting to a reinstalled Hub".tr, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                    }
+                                }
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextMuted)
                             }
                         }
                     }
                 }
                 }
-                if (selectedTabIndex == 3) {
+                if (currentTab == "system") {
                 item {
                     Text(
                         text = "DEVELOPER".tr,
@@ -1215,10 +1549,31 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                             var showImportWarning by remember { mutableStateOf(false) }
                             var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
                             var importStatus by remember { mutableStateOf<String?>(null) }
+                            var showLegacyConfirmDialog by remember { mutableStateOf(false) }
+                            var showExportSuccessDialog by remember { mutableStateOf(false) }
+                            var pendingLegacyImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
+                            var pendingLegacyMnemonic by remember { mutableStateOf("") }
+                            // R5b: the typed Word Cloud differs from the stored one; the user decides.
+                            var wordCloudMismatch by remember { mutableStateOf<com.noslop.app.data.WordCloudCheck.Differs?>(null) }
+                            var mismatchMediaOption by remember { mutableStateOf(com.noslop.app.data.BackupMediaOption.OWNED_ONLY) }
+
+                            val isBackupExporting by viewModel.isBackupExporting.collectAsState()
+
+                            var selectedMediaOption by remember { mutableStateOf(com.noslop.app.data.BackupMediaOption.OWNED_ONLY) }
 
                             val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
                                 if (uri != null && mnemonicInput.isNotBlank()) {
-                                    viewModel.exportBackupToUri(context, mnemonicInput, uri)
+                                    val mnemonicToUse = mnemonicInput
+                                    val mediaOpt = selectedMediaOption
+                                    importStatus = com.noslop.app.util.LanguageManager.translate("Exporting backup...")
+                                    viewModel.exportBackupToUri(context, mnemonicToUse, uri, mediaOpt) { success, errMsg ->
+                                        if (success) {
+                                            showExportSuccessDialog = true
+                                            importStatus = null
+                                        } else {
+                                            importStatus = errMsg ?: com.noslop.app.util.LanguageManager.translate("Export failed.")
+                                        }
+                                    }
                                     mnemonicInput = ""
                                 }
                             }
@@ -1235,13 +1590,20 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     isExporting = true
                                     showMnemonicDialog = true
                                 },
+                                enabled = !isBackupExporting,
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlack, contentColor = AccentGreen),
                                 border = BorderStroke(1.dp, AccentGreen)
                             ) {
-                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Export Profile (Zip)".tr, fontWeight = FontWeight.Bold)
+                                if (isBackupExporting) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AccentGreen, strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Exporting Backup...".tr, fontWeight = FontWeight.Bold)
+                                } else {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Export Profile (Zip)".tr, fontWeight = FontWeight.Bold)
+                                }
                             }
 
                             Spacer(modifier = Modifier.height(8.dp))
@@ -1264,18 +1626,92 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                             HorizontalDivider(color = BorderSubtle)
                             Spacer(modifier = Modifier.height(24.dp))
 
+                            val scope = rememberCoroutineScope()
+
+                            LaunchedEffect(showMnemonicDialog, isExporting) {
+                                if (com.noslop.app.BuildConfig.AUTOFILL_BACKUP_MNEMONIC && showMnemonicDialog && isExporting && mnemonicInput.isBlank()) {
+                                    val stored = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        com.noslop.app.NoSlopApp.repository.getWordCloudMnemonic()
+                                    }
+                                    if (stored.isNotBlank()) mnemonicInput = stored
+                                }
+                            }
+
                             if (showMnemonicDialog) {
+
                                 AlertDialog(
                                     onDismissRequest = { showMnemonicDialog = false },
-                                    title = { Text(if (isExporting) "Export Backup".tr else "Import Backup".tr) },
+                                    title = { Text(if (isExporting) "Export Identity Backup".tr else "Import Backup".tr, color = TextLight, fontWeight = FontWeight.Bold) },
                                     text = {
                                         Column {
-                                            Text("Please enter your Word Cloud password to encrypt/decrypt the backup.".tr, color = TextMuted)
-                                            Spacer(modifier = Modifier.height(8.dp))
+                                            if (isExporting) {
+                                                Text(
+                                                    "Your sovereign identity and database will be encrypted with your 12-word Word Cloud. Choose a backup format:".tr,
+                                                    color = TextMuted,
+                                                    fontSize = 13.sp
+                                                )
+                                                Spacer(modifier = Modifier.height(12.dp))
+
+                                                // Option 1: IDs & Keys Only (Lightweight)
+                                                Card(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { selectedMediaOption = com.noslop.app.data.BackupMediaOption.NONE },
+                                                    colors = CardDefaults.cardColors(
+                                                        containerColor = if (selectedMediaOption == com.noslop.app.data.BackupMediaOption.NONE) AccentGreen.copy(alpha = 0.15f) else PrimaryBlack
+                                                    ),
+                                                    border = BorderStroke(1.dp, if (selectedMediaOption == com.noslop.app.data.BackupMediaOption.NONE) AccentGreen else BorderSubtle)
+                                                ) {
+                                                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                        RadioButton(
+                                                            selected = selectedMediaOption == com.noslop.app.data.BackupMediaOption.NONE,
+                                                            onClick = { selectedMediaOption = com.noslop.app.data.BackupMediaOption.NONE },
+                                                            colors = RadioButtonDefaults.colors(selectedColor = AccentGreen)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Column {
+                                                            Text("IDs & Keys Only (Lightweight)".tr, fontWeight = FontWeight.Bold, color = TextLight, fontSize = 13.sp)
+                                                            Text("Keys, contacts, groups & database (~100 KB). Fast & media re-syncs from peers.".tr, color = TextMuted, fontSize = 11.sp)
+                                                        }
+                                                    }
+                                                }
+
+                                                Spacer(modifier = Modifier.height(8.dp))
+
+                                                // Option 2: Full Backup (Owned Media Included)
+                                                Card(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { selectedMediaOption = com.noslop.app.data.BackupMediaOption.OWNED_ONLY },
+                                                    colors = CardDefaults.cardColors(
+                                                        containerColor = if (selectedMediaOption == com.noslop.app.data.BackupMediaOption.OWNED_ONLY) AccentGreen.copy(alpha = 0.15f) else PrimaryBlack
+                                                    ),
+                                                    border = BorderStroke(1.dp, if (selectedMediaOption == com.noslop.app.data.BackupMediaOption.OWNED_ONLY) AccentGreen else BorderSubtle)
+                                                ) {
+                                                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                        RadioButton(
+                                                            selected = selectedMediaOption == com.noslop.app.data.BackupMediaOption.OWNED_ONLY,
+                                                            onClick = { selectedMediaOption = com.noslop.app.data.BackupMediaOption.OWNED_ONLY },
+                                                            colors = RadioButtonDefaults.colors(selectedColor = AccentGreen)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Column {
+                                                            Text("Full Backup (Owned Media Included)".tr, fontWeight = FontWeight.Bold, color = TextLight, fontSize = 13.sp)
+                                                            Text("Keys, database, and all media created by your node.".tr, color = TextMuted, fontSize = 11.sp)
+                                                        }
+                                                    }
+                                                }
+
+                                                Spacer(modifier = Modifier.height(12.dp))
+                                            } else {
+                                                Text("Please enter your Word Cloud password to decrypt the backup archive:".tr, color = TextMuted)
+                                                Spacer(modifier = Modifier.height(8.dp))
+                                            }
+
                                             OutlinedTextField(
                                                 value = mnemonicInput,
                                                 onValueChange = { mnemonicInput = it },
-                                                label = { Text("Word Cloud (BIP39 Mnemonic)".tr) },
+                                                label = { Text("Word Cloud (Mnemonic)".tr) },
                                                 colors = OutlinedTextFieldDefaults.colors(
                                                     focusedBorderColor = AccentGreen,
                                                     unfocusedBorderColor = BorderSubtle,
@@ -1286,18 +1722,35 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                         }
                                     },
                                     confirmButton = {
-                                        TextButton(
+                                        Button(
                                             onClick = {
-                                                showMnemonicDialog = false
-                                                if (isExporting) {
-                                                    exportLauncher.launch("noslop_backup.zip")
-                                                } else {
-                                                    importLauncher.launch(arrayOf("application/zip"))
+                                                val mnemonicToVerify = mnemonicInput.trim()
+                                                val mediaOpt = selectedMediaOption
+                                                scope.launch {
+                                                    // R5b: compared in canonical form (case and spacing ignored); a real
+                                                    // difference is shown with its size and left to the user, instead of a
+                                                    // dead end that made backing up impossible.
+                                                    val check = if (isExporting) viewModel.checkWordCloud(mnemonicToVerify) else com.noslop.app.data.WordCloudCheck.NothingStored
+                                                    if (check is com.noslop.app.data.WordCloudCheck.Differs) {
+                                                        showMnemonicDialog = false
+                                                        mismatchMediaOption = mediaOpt
+                                                        wordCloudMismatch = check
+                                                    } else {
+                                                        showMnemonicDialog = false
+                                                        if (isExporting) {
+                                                            val prefix = if (mediaOpt == com.noslop.app.data.BackupMediaOption.NONE) "noslop_keys_" else "noslop_full_"
+                                                            val exportTimestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                                                            exportLauncher.launch("$prefix$exportTimestamp.zip")
+                                                        } else {
+                                                            importLauncher.launch(arrayOf("application/zip"))
+                                                        }
+                                                    }
                                                 }
                                             },
-                                            enabled = mnemonicInput.isNotBlank()
+                                            enabled = mnemonicInput.isNotBlank(),
+                                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
                                         ) {
-                                            Text(if (isExporting) "Save File".tr else "Select File".tr, color = AccentGreen, fontWeight = FontWeight.Bold)
+                                            Text(if (isExporting) "Export File".tr else "Select File".tr, fontWeight = FontWeight.Bold)
                                         }
                                     },
                                     dismissButton = {
@@ -1307,6 +1760,44 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                     },
                                     containerColor = SurfaceDark,
                                     titleContentColor = TextLight
+                                )
+                            }
+
+                            // ─── R5b: typed Word Cloud differs from the stored one ───
+                            wordCloudMismatch?.let { mismatch ->
+                                AlertDialog(
+                                    onDismissRequest = { wordCloudMismatch = null },
+                                    title = { Text("Word Cloud Differs".tr, color = TemporaryAmber, fontWeight = FontWeight.Bold) },
+                                    text = {
+                                        Text(
+                                            com.noslop.app.util.LanguageManager.translate("The words you typed differ from the Word Cloud saved on this device in {count} of {total} places. The backup is encrypted with the words you typed and will open only with exactly those words. Continue only if they are the words you have written down.")
+                                                .replace("{count}", mismatch.differingWords.toString())
+                                                .replace("{total}", maxOf(mismatch.storedWords, mismatch.typedWords).toString()),
+                                            color = TextMuted
+                                        )
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                wordCloudMismatch = null
+                                                val prefix = if (mismatchMediaOption == com.noslop.app.data.BackupMediaOption.NONE) "noslop_keys_" else "noslop_full_"
+                                                val exportTimestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                                                exportLauncher.launch("$prefix$exportTimestamp.zip")
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = TemporaryAmber, contentColor = PrimaryBlack)
+                                        ) {
+                                            Text("Back Up With These Words".tr, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = {
+                                            wordCloudMismatch = null
+                                            showMnemonicDialog = true
+                                        }) {
+                                            Text("Re-enter Words".tr, color = AccentGreen)
+                                        }
+                                    },
+                                    containerColor = SurfaceDark
                                 )
                             }
 
@@ -1341,7 +1832,23 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                             onClick = {
                                                 showImportWarning = false
                                                 importStatus = "Importing..."
-                                                viewModel.importBackupFromUri(context, mnemonicInput, pendingImportUri!!) { success ->
+                                                val uriToImport = pendingImportUri!!
+                                                val mnemonicToUse = mnemonicInput
+                                                viewModel.importBackupFromUri(
+                                                    context,
+                                                    mnemonicToUse,
+                                                    uriToImport,
+                                                    allowLegacyUnauthenticated = false,
+                                                    onLegacyDetected = {
+                                                        pendingLegacyImportUri = uriToImport
+                                                        pendingLegacyMnemonic = mnemonicToUse
+                                                        showLegacyConfirmDialog = true
+                                                        importStatus = "Legacy archive detected. Confirmation required."
+                                                    },
+                                                    onFailed = { reason ->
+                                                        importStatus = com.noslop.app.util.LanguageManager.translate("Import failed: {reason}").replace("{reason}", reason)
+                                                    }
+                                                ) { success ->
                                                     if (!success) {
                                                         importStatus = "Import failed. Check password and file."
                                                     }
@@ -1360,6 +1867,103 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                                         }
                                     },
                                     containerColor = SurfaceDark
+                                )
+                            }
+
+                            if (showExportSuccessDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showExportSuccessDialog = false },
+                                    containerColor = SurfaceDark,
+                                    title = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = AccentGreen, modifier = Modifier.size(24.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("Backup Exported".tr, color = TextLight, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    text = {
+                                        Text("The backup exported successfully!".tr, color = TextMuted)
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = { showExportSuccessDialog = false },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                                        ) {
+                                            Text("OK".tr, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                )
+                            }
+
+                            if (showLegacyConfirmDialog && pendingLegacyImportUri != null) {
+                                AlertDialog(
+                                    onDismissRequest = {
+                                        showLegacyConfirmDialog = false
+                                        pendingLegacyImportUri = null
+                                        pendingLegacyMnemonic = ""
+                                    },
+                                    containerColor = SurfaceDark,
+                                    title = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Warning, contentDescription = null, tint = TemporaryAmber, modifier = Modifier.size(24.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("Legacy Unauthenticated Backup".tr, color = TemporaryAmber, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    text = {
+                                        Column {
+                                            Text(
+                                                "This backup uses legacy AES-CBC encryption without an AEAD authentication tag (predates NoSlop authenticated backups). ".tr +
+                                                "Its authenticity and integrity cannot be mathematically verified. ".tr +
+                                                "Do you want to proceed with importing this legacy archive?".tr,
+                                                color = TextMuted
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Text(
+                                                "The app will restart automatically after import.".tr,
+                                                color = TextLight,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                showLegacyConfirmDialog = false
+                                                val uri = pendingLegacyImportUri!!
+                                                val mnemonic = pendingLegacyMnemonic
+                                                pendingLegacyImportUri = null
+                                                pendingLegacyMnemonic = ""
+                                                importStatus = "Importing legacy backup..."
+                                                viewModel.importBackupFromUri(
+                                                    context,
+                                                    mnemonic,
+                                                    uri,
+                                                    allowLegacyUnauthenticated = true,
+                                                    onFailed = { reason ->
+                                                        importStatus = com.noslop.app.util.LanguageManager.translate("Import failed: {reason}").replace("{reason}", reason)
+                                                    }
+                                                ) { success ->
+                                                    if (!success) {
+                                                        importStatus = "Legacy import failed. Check password and file."
+                                                    }
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = TemporaryAmber, contentColor = PrimaryBlack)
+                                        ) {
+                                            Text("Proceed with Import".tr, fontWeight = FontWeight.Bold)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = {
+                                            showLegacyConfirmDialog = false
+                                            pendingLegacyImportUri = null
+                                            pendingLegacyMnemonic = ""
+                                            importStatus = null
+                                        }) {
+                                            Text("Cancel".tr, color = AccentGreen)
+                                        }
+                                    }
                                 )
                             }
 
@@ -1415,7 +2019,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                 } // End Tab 3
                 }
 
-                if (selectedTabIndex == 4 && isCreatorEnabled) {
+                if (currentTab == "studio") {
                     item {
                         CreatorStudioTab(viewModel = viewModel)
                     }
@@ -1490,6 +2094,37 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
                         modifier = Modifier.clickable { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/gaborkukucska/NoSlop/blob/main/docs/PRIVACY_POLICY.md"))) }.padding(vertical = 4.dp)
                     )
 
+                    // NOSLOP_SOURCE_CREDIT_V1 — the credits the sources' terms ask for.
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text("Content sources".tr, color = TextLight, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Each slide names its source and creator. Tap the source to open the original page.".tr, color = TextMuted, fontSize = 13.sp)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "Made using Openverse but not endorsed or certified by Openverse.".tr,
+                        color = TextMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://openverse.org"))) }.padding(vertical = 2.dp)
+                    )
+                    Text(
+                        "Photos and videos provided by Pexels.".tr,
+                        color = AccentGreen,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://www.pexels.com"))) }.padding(vertical = 2.dp)
+                    )
+                    Text(
+                        "Music from Jamendo, under each artist's licence.".tr,
+                        color = AccentGreen,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://www.jamendo.com"))) }.padding(vertical = 2.dp)
+                    )
+                    Text("Images from Wikimedia Commons and Openverse are shown under each file's licence.".tr, color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp))
+                    Text(
+                        "Source terms".tr,
+                        color = AccentGreen,
+                        modifier = Modifier.clickable { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/gaborkukucska/NoSlop/blob/main/docs/SOURCES.md"))) }.padding(vertical = 4.dp)
+                    )
+
                     Spacer(modifier = Modifier.height(24.dp))
                     HorizontalDivider(color = BorderSubtle)
                     Spacer(modifier = Modifier.height(16.dp))
@@ -1509,4 +2144,7 @@ fun SettingsTab(viewModel: NoSlopViewModel, onNavigateToHubs: () -> Unit = {}) {
             }
         )
     }
+
+    // NOSLOP_BACKUP_PROMPT_AFTER_UPDATE_V1: the backup popup that was here is now BackupPromptHost
+    // (ui/components/BackupPromptDialog.kt), placed once in the main screen so it shows on any tab.
 }

@@ -106,7 +106,7 @@ fun ReportIssueScreen(onBack: () -> Unit) {
 
         Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             Text(
-                text = "Help us improve NoSlop. Your report will be sent to our secure relay and tracked on GitHub.".tr,
+                text = "Help us improve NoSlop. Your report goes through our relay to a public GitHub issue, so leave out anything private. For a security problem, email noslop.me@proton.me instead.".tr,
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextMuted,
                 modifier = Modifier.padding(bottom = 16.dp)
@@ -138,7 +138,7 @@ fun ReportIssueScreen(onBack: () -> Unit) {
                     readOnly = true,
                     label = { Text("Issue Type".tr) },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expandedTypeDropdown) },
-                    modifier = Modifier.menuAnchor().fillMaxWidth(),
+                    modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AccentGreen,
                         unfocusedBorderColor = BorderSubtle,
@@ -278,7 +278,7 @@ fun ReportIssueScreen(onBack: () -> Unit) {
                                 "body" to bodyBuilder.toString()
                             )
 
-                            val json = Gson().toJson(payload)
+                            val json = com.noslop.app.util.Json.gson.toJson(payload)
                             val requestBody = json.toRequestBody("application/json".toMediaType())
 
                             val request = Request.Builder()

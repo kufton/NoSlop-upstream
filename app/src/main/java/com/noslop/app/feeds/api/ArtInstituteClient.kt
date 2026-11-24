@@ -23,7 +23,7 @@ import okhttp3.Request
 object ArtInstituteClient {
 
     private const val TAG = "ARTIC_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
     private const val DEFAULT_IIIF = "https://www.artic.edu/iiif/2"
@@ -55,8 +55,8 @@ object ArtInstituteClient {
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
-                .header("AIC-User-Agent", "NoSlop-Android/1.0")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
+                .header("AIC-User-Agent", "NoSlop-Android (${com.noslop.app.net.NoSlopUserAgent.CONTACT})")
                 .build()
 
             val body = client.newCall(request).execute().use { res ->

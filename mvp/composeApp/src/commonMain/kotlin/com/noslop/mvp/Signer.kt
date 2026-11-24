@@ -40,9 +40,19 @@ fun sign(payload: String, privateKeyB64: String): String {
     return if (sig.isEmpty()) "" else Base64.encode(sig)
 }
 
+/**
+ * Verify a base64 Ed25519 signature. Returns false — never throws — for anything that is not a valid
+ * signature by [publicKeyB64], including input that is not base64 at all.
+ */
+// NOSLOP_SEC_F09_V1: signature and key arrive from the network. `Base64.decode` throws on malformed input,
+// and that exception used to travel up through MeshNode into the transport read loop and take the link
+// down on every leaf the hub relayed the packet to. A bad encoding is just a failed verification.
 @OptIn(ExperimentalEncodingApi::class)
-fun verify(payload: String, signatureB64: String, publicKeyB64: String): Boolean =
+fun verify(payload: String, signatureB64: String, publicKeyB64: String): Boolean = try {
     Signer.verifyRaw(payload.encodeToByteArray(), Base64.decode(signatureB64), Base64.decode(publicKeyB64))
+} catch (e: Exception) {
+    false
+}
 
 /**
  * RFC 8032 Ed25519 **test vector 2** — the cross-platform conformance anchor (independently computed +

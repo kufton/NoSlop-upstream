@@ -42,8 +42,11 @@ object MediaProxyService {
         return diff == 0
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var proxyScope: CoroutineScope? = null
     private var serverSocket: ServerSocket? = null
+    private val activeConnections = java.util.concurrent.atomic.AtomicInteger(0)
+    private const val MAX_ACTIVE_CONNECTIONS = 16
+
     var isRunning = false
         private set
 
@@ -51,9 +54,14 @@ object MediaProxyService {
         if (isRunning) return
         Logger.info(TAG, "Starting MediaProxyService...")
         isRunning = true
+        val scope = com.noslop.app.util.AppScopes.io
+        proxyScope = scope
         scope.launch {
             try {
-                serverSocket = ServerSocket(LOCAL_PORT, 100, java.net.InetAddress.getByName("127.0.0.1"))
+                serverSocket = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), LOCAL_PORT), 100)
+                }
                 Logger.info(TAG, "MediaProxyService successfully bound to http://127.0.0.1:$LOCAL_PORT")
                 while (isActive && isRunning) {
                     val clientSocket = serverSocket?.accept() ?: break
@@ -71,7 +79,9 @@ object MediaProxyService {
     fun stop() {
         isRunning = false
         try { serverSocket?.close() } catch (e: Exception) {}
-        scope.cancel()
+        serverSocket = null
+        proxyScope?.cancel()
+        proxyScope = null
     }
 
     fun buildProxyUrl(onionAddress: String, mediaId: String): String {
@@ -79,11 +89,19 @@ object MediaProxyService {
     }
 
     private suspend fun handleHttpRequest(clientSocket: Socket) = withContext(Dispatchers.IO) {
+        val currentConnections = activeConnections.incrementAndGet()
+        if (currentConnections > MAX_ACTIVE_CONNECTIONS) {
+            activeConnections.decrementAndGet()
+            Logger.warn(TAG, "Rejecting proxy request: max active connections ($MAX_ACTIVE_CONNECTIONS) reached")
+            try { clientSocket.close() } catch (_: Exception) {}
+            return@withContext
+        }
         try {
+            clientSocket.soTimeout = 5000 // 5-second deadline for headers (F16)
             val input = clientSocket.getInputStream()
             val output = clientSocket.getOutputStream()
             
-            val requestLines = readHttpHeaders(input)
+            val requestLines = readHttpHeaders(input, clientSocket)
             if (requestLines.isEmpty()) {
                 Logger.warn(TAG, "Empty request from client")
                 return@withContext
@@ -149,7 +167,8 @@ object MediaProxyService {
             if (localFile != null && localFile.exists()) {
                 Logger.info(TAG, "Serving $mediaId from disk cache at ${localFile.absolutePath}")
                 val metadata = MediaManager.getMetadataSync(mediaId)
-                streamFile(localFile, metadata?.mimeType ?: "application/octet-stream", output)
+                val rangeHeader = requestLines.find { it.startsWith("Range:", ignoreCase = true) }
+                streamFile(localFile, metadata?.mimeType ?: "application/octet-stream", output, rangeHeader)
                 return@withContext
             }
 
@@ -219,10 +238,8 @@ object MediaProxyService {
                         
                         if (fileToRead != null && fileToRead.exists()) {
                             try {
-                                java.io.RandomAccessFile(fileToRead, "r").use { raf ->
-                                    raf.seek(streamedBytes)
-                                    raf.readFully(buffer, 0, toRead)
-                                }
+                                val got = MediaCrypto.readAt(fileToRead, MediaVault.key(), streamedBytes, buffer, toRead)
+                                if (got != toRead) throw java.io.EOFException("read $got of $toRead bytes")
                                 output.write(buffer, 0, toRead)
                                 output.flush()
                                 streamedBytes += toRead
@@ -270,51 +287,164 @@ object MediaProxyService {
         } catch (e: Exception) {
             Logger.warn(TAG, "Media streaming proxy interrupted: ${e.message}")
         } finally {
+            activeConnections.decrementAndGet()
             try { clientSocket.close() } catch (e: Exception) {}
         }
     }
 
-    private fun streamFile(file: File, contentType: String, output: OutputStream) {
+    sealed class RangeResult {
+        data class Satisfiable(val start: Long, val end: Long) : RangeResult()
+        object Unsatisfiable : RangeResult()
+        object None : RangeResult()
+    }
+
+    internal fun parseRange(rangeHeader: String?, totalLength: Long): RangeResult {
+        if (rangeHeader.isNullOrBlank()) return RangeResult.None
+        val headerVal = if (rangeHeader.startsWith("Range:", ignoreCase = true)) {
+            rangeHeader.substringAfter(":").trim()
+        } else {
+            rangeHeader.trim()
+        }
+        if (!headerVal.startsWith("bytes=", ignoreCase = true)) return RangeResult.None
+        if (totalLength <= 0L) return RangeResult.Unsatisfiable
+
+        val spec = headerVal.substringAfter("=").trim()
+        // U11: Strict range syntax check — require hyphen and at most 2 parts
+        if (!spec.contains("-")) return RangeResult.Unsatisfiable
+        val parts = spec.split("-")
+        if (parts.size != 2) return RangeResult.Unsatisfiable
+
+        if (spec.startsWith("-")) {
+            val suffix = parts[1].trim().toLongOrNull()
+            if (suffix == null || suffix <= 0) return RangeResult.Unsatisfiable
+            val s = maxOf(0L, totalLength - suffix)
+            val e = totalLength - 1
+            return RangeResult.Satisfiable(s, e)
+        }
+
+        val s = parts[0].trim().toLongOrNull() ?: return RangeResult.Unsatisfiable
+        if (s < 0 || s >= totalLength) return RangeResult.Unsatisfiable
+
+        val eStr = parts[1].trim()
+        val e = if (eStr.isNotEmpty()) {
+            val endParsed = eStr.toLongOrNull() ?: return RangeResult.Unsatisfiable
+            if (endParsed < s) return RangeResult.Unsatisfiable // reversed range
+            minOf(endParsed, totalLength - 1)
+        } else {
+            totalLength - 1
+        }
+        return RangeResult.Satisfiable(s, e)
+    }
+
+    private fun streamFile(file: File, contentType: String, output: OutputStream, rangeHeader: String? = null) {
         try {
-            val headers = """
-                HTTP/1.1 200 OK
+            // NOSLOP_MEDIA_ENCRYPTION_V1: lengths and ranges are of the content, not of the stored file.
+            val totalLength = MediaCrypto.contentLength(file)
+            val rangeResult = parseRange(rangeHeader, totalLength)
+
+            if (rangeResult is RangeResult.Unsatisfiable) {
+                val errorHeaders = """
+                    HTTP/1.1 416 Range Not Satisfiable
+                    Content-Range: bytes */$totalLength
+                    Content-Length: 0
+                    Connection: close
+                    
+                """.trimIndent().replace("\n", "\r\n") + "\r\n"
+                output.write(errorHeaders.toByteArray(Charsets.UTF_8))
+                output.flush()
+                return
+            }
+
+            val (start, end, isPartial) = when (rangeResult) {
+                is RangeResult.Satisfiable -> Triple(rangeResult.start, rangeResult.end, true)
+                else -> Triple(0L, maxOf(0L, totalLength - 1), false)
+            }
+
+            val contentLength = if (totalLength == 0L) 0L else (end - start + 1)
+            val headers = if (isPartial) {
+                """
+                HTTP/1.1 206 Partial Content
                 Content-Type: $contentType
-                Content-Length: ${file.length()}
+                Content-Range: bytes $start-$end/$totalLength
+                Content-Length: $contentLength
+                Accept-Ranges: bytes
                 Connection: close
                 
-            """.trimIndent().replace("\n", "\r\n") + "\r\n"
-            
+                """.trimIndent().replace("\n", "\r\n") + "\r\n"
+            } else {
+                """
+                HTTP/1.1 200 OK
+                Content-Type: $contentType
+                Content-Length: $totalLength
+                Accept-Ranges: bytes
+                Connection: close
+                
+                """.trimIndent().replace("\n", "\r\n") + "\r\n"
+            }
+
             output.write(headers.toByteArray(Charsets.UTF_8))
             output.flush()
 
-            file.inputStream().use { input ->
-                val buffer = ByteArray(32 * 1024)
-                var bytesRead: Int
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
+            if (contentLength > 0L) {
+                MediaCrypto.openInput(file, MediaVault.key(), start).use { input ->
+                    val buffer = ByteArray(32 * 1024)
+                    var remaining = contentLength
+                    while (remaining > 0) {
+                        val toRead = Math.min(buffer.size.toLong(), remaining).toInt()
+                        val bytesRead = input.read(buffer, 0, toRead)
+                        if (bytesRead == -1) break
+                        output.write(buffer, 0, bytesRead)
+                        remaining -= bytesRead
+                    }
                 }
+                output.flush()
             }
-            output.flush()
-            Logger.info(TAG, "File ${file.name} streamed successfully from disk")
+            Logger.info(TAG, "File ${file.name} streamed successfully from disk (partial=$isPartial, range=$start-$end)")
         } catch (e: Exception) {
             Logger.warn(TAG, "Error streaming file ${file.name}: ${e.message}")
         }
     }
 
-    private fun readHttpHeaders(input: InputStream): List<String> {
-        val lines = mutableListOf<String>()
+    private fun readHttpHeaders(input: InputStream, clientSocket: Socket? = null): List<String> {
         val builder = java.lang.StringBuilder()
         var c: Int
+        var totalBytes = 0
+        val maxHeaderBytes = 16 * 1024 // 16 KB header limit (F16)
+        val deadline = System.currentTimeMillis() + 5000L
         try {
-            while (input.read().also { c = it } != -1) {
+            while (true) {
+                val remaining = (deadline - System.currentTimeMillis()).toInt()
+                if (remaining <= 0) {
+                    Logger.warn(TAG, "Header deadline exceeded ($totalBytes bytes) — terminating request")
+                    return emptyList()
+                }
+                try { clientSocket?.soTimeout = remaining } catch (_: Exception) {}
+                c = input.read()
+                if (c == -1) break
+                if (System.currentTimeMillis() > deadline) {
+                    Logger.warn(TAG, "Header deadline exceeded after read ($totalBytes bytes) — terminating request")
+                    return emptyList()
+                }
                 builder.append(c.toChar())
+                totalBytes++
+                if (totalBytes >= maxHeaderBytes) {
+                    Logger.warn(TAG, "Header byte limit exceeded ($totalBytes bytes) — terminating request")
+                    return emptyList()
+                }
                 if (builder.endsWith("\r\n\r\n")) {
                     break
                 }
             }
-        } catch (e: Exception) {}
-        val raw = builder.toString().trimEnd()
-        return if (raw.isEmpty()) emptyList() else raw.split("\r\n")
+        } catch (e: Exception) {
+            Logger.debug(TAG, "readHttpHeaders interrupted/timeout: ${e.message}")
+            return emptyList()
+        }
+        val raw = builder.toString()
+        if (!raw.endsWith("\r\n\r\n")) {
+            return emptyList()
+        }
+        val trimmed = raw.trimEnd()
+        return if (trimmed.isEmpty()) emptyList() else trimmed.split("\r\n")
     }
 
     private fun sendHttpError(output: OutputStream, code: Int, message: String) {

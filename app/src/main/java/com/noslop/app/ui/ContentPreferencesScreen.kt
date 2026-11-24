@@ -10,7 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Search
@@ -78,7 +78,7 @@ fun ContentPreferencesScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back".tr, tint = AccentGreen)
             }
             Text(
                 text = "Settings".tr,
@@ -410,13 +410,6 @@ fun ContentPreferencesScreen(
                     .filter { it.isNotEmpty() }
                     .toSet()
 
-                // Pre-warm the Invidious instance cache so the first search is fast
-                LaunchedEffect(Unit) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        try { com.noslop.app.feeds.api.InvidiousApiClient.preWarmInstances() } catch (_: Exception) {}
-                    }
-                }
-
                 LaunchedEffect(channelSearchQuery) {
                     if (channelSearchQuery.isBlank()) {
                         searchedChannels = emptyList()
@@ -644,6 +637,7 @@ fun ContentPreferencesScreen(
                     "it" to "Italiano", "pt" to "Português", "ru" to "Русский", "zh" to "中文",
                     "ja" to "日本語", "ko" to "한국어", "ar" to "العربية", "hi" to "हिन्दी",
                     "nl" to "Nederlands", "tr" to "Türkçe", "pl" to "Polski", "sv" to "Svenska",
+                    "uk" to "Українська", "cs" to "Čeština", "ro" to "Română",
                     "id" to "Bahasa Indonesia", "vi" to "Tiếng Việt", "th" to "ไทย", "el" to "Ελληνικά",
                     "hu" to "Magyar"
                 )
@@ -664,7 +658,7 @@ fun ContentPreferencesScreen(
                             focusedBorderColor = AccentGreen, unfocusedBorderColor = BorderSubtle,
                             focusedTextColor = TextLight, unfocusedTextColor = TextLight
                         ),
-                        modifier = Modifier.menuAnchor().fillMaxWidth()
+                        modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                     )
                     ExposedDropdownMenu(
                         expanded = expanded,
@@ -819,6 +813,126 @@ fun ContentPreferencesScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
+            // ────────────────── BANNED MESH NODES (COLLAPSIBLE) ──────────────────
+            item {
+                val bannedNodes by viewModel.bannedNodes.collectAsState()
+                var isBannedNodesExpanded by remember { mutableStateOf(false) }
+                var manualNodeBanInput by remember { mutableStateOf("") }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    border = BorderStroke(1.dp, if (isBannedNodesExpanded) DestructiveRed else BorderSubtle)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { isBannedNodesExpanded = !isBannedNodesExpanded },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Banned Mesh Nodes 🚫".tr, style = MaterialTheme.typography.titleMedium, color = DestructiveRed, fontWeight = FontWeight.Bold)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    color = DestructiveRed.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(
+                                        text = "{count} banned".tr.replace("{count}", bannedNodes.size.toString()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = DestructiveRed,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = if (isBannedNodesExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Toggle Banned Nodes",
+                                tint = DestructiveRed
+                            )
+                        }
+
+                        if (isBannedNodesExpanded) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "Banned mesh nodes are dropped at the firewall and hidden from discoverable lists until they permanently exit or are unbanned.".tr,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            if (bannedNodes.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    bannedNodes.forEach { node ->
+                                        FilterChip(
+                                            selected = true,
+                                            onClick = { viewModel.unbanNode(node.publicKeyB64) },
+                                            label = { Text("${node.handle} (${node.publicKeyB64.take(6)}...)", style = MaterialTheme.typography.labelSmall) },
+                                            trailingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "Unban",
+                                                    tint = DestructiveRed,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = DestructiveRed.copy(alpha = 0.15f),
+                                                selectedLabelColor = DestructiveRed
+                                            ),
+                                            border = FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = true,
+                                                borderColor = DestructiveRed,
+                                                selectedBorderColor = DestructiveRed
+                                            )
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = manualNodeBanInput,
+                                    onValueChange = { manualNodeBanInput = it },
+                                    label = { Text("Ban by public key".tr) },
+                                    placeholder = { Text("MCowBQ...".tr) },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = DestructiveRed, unfocusedBorderColor = BorderSubtle,
+                                        focusedTextColor = TextLight, unfocusedTextColor = TextLight
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        if (manualNodeBanInput.isNotBlank()) {
+                                            viewModel.banNode(manualNodeBanInput.trim(), "Custom")
+                                            manualNodeBanInput = ""
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = TextLight),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(54.dp)
+                                ) {
+                                    Text("Ban".tr, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+
             // ────────────────── CHANNEL CREATION CUT-OFF DATE ──────────────────
             item {
                 val cutoffSettings by viewModel.channelCutoffSettings.collectAsState()
@@ -894,7 +1008,7 @@ fun ContentPreferencesScreen(
                                     focusedBorderColor = AccentGreen, unfocusedBorderColor = BorderSubtle,
                                     focusedTextColor = TextLight, unfocusedTextColor = TextLight
                                 ),
-                                modifier = Modifier.menuAnchor().fillMaxWidth()
+                                modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                             )
                             ExposedDropdownMenu(
                                 expanded = yearExpanded,
@@ -931,7 +1045,7 @@ fun ContentPreferencesScreen(
                                     focusedBorderColor = AccentGreen, unfocusedBorderColor = BorderSubtle,
                                     focusedTextColor = TextLight, unfocusedTextColor = TextLight
                                 ),
-                                modifier = Modifier.menuAnchor().fillMaxWidth()
+                                modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                             )
                             ExposedDropdownMenu(
                                 expanded = monthExpanded,
@@ -1029,6 +1143,8 @@ fun ManageSourcesDialog(
     var showApiWarningFor by remember { mutableStateOf<String?>(null) }
     val allLibrarySources = SourceLibrary.sources
     val activeSourceIds = savedSources.filter { it.isActive }.map { it.id }.toSet()
+    val sourceHealth by com.noslop.app.feeds.SourceHealth.state.collectAsState()
+    val failingHosts = remember(sourceHealth) { com.noslop.app.feeds.SourceHealthRules.failing(sourceHealth) }
 
     // Group sources by category for clean presentation
     val groupedSources = allLibrarySources
@@ -1076,13 +1192,23 @@ fun ManageSourcesDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(
-                                        text = src.title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = TextLight,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    // NOSLOP_SOURCE_STATUS_V1 — say when the source isn't answering.
+                                    val problem = com.noslop.app.feeds.SourceHealthRules.problemFor(src.url, src.feedType, failingHosts)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = src.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextLight,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        if (problem != null) {
+                                            Text(
+                                                text = "Not responding".tr + (problem.lastProblem?.let { " ($it)" } ?: ""),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = androidx.compose.ui.graphics.Color(0xFFFFB74D)
+                                            )
+                                        }
+                                    }
                                     Switch(
                                         checked = isActive,
                                         onCheckedChange = { 

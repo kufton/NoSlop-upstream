@@ -26,7 +26,7 @@ import okhttp3.Request
 object WikipediaApiClient {
 
     private const val TAG = "WIKIPEDIA_API"
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
 
     suspend fun searchArticles(
@@ -34,8 +34,17 @@ object WikipediaApiClient {
         sourceId: String = "api-wikipedia-search",
         limit: Int = 12,
         language: String = "en"
-    ): List<FeedItem> {
-        if (query.isBlank()) return emptyList()
+    ): List<FeedItem> = searchArticlesPage(query, 1, sourceId, limit, language).items
+
+    /** E5s2: one page of [searchArticles] (pages numbered from 1; Wikipedia pages by result offset). */
+    suspend fun searchArticlesPage(
+        query: String,
+        page: Int,
+        sourceId: String = "api-wikipedia-search",
+        limit: Int = 12,
+        language: String = "en"
+    ): SourcePage {
+        if (query.isBlank()) return SourcePage.NONE
 
         return try {
             val q = java.net.URLEncoder.encode(query, "UTF-8")
@@ -43,43 +52,63 @@ object WikipediaApiClient {
             // so one request gets both the hit list and readable summaries.
             val url = "https://$language.wikipedia.org/w/api.php?action=query" +
                 "&generator=search&gsrsearch=$q&gsrlimit=$limit&gsrnamespace=0" +
+                (if (page > 1) "&gsroffset=${(page - 1) * limit}" else "") +
                 "&prop=extracts|pageimages|info&exintro=1&explaintext=1&exlimit=max" +
-                "&piprop=thumbnail&pithumbsize=800&inprop=url&format=json&formatversion=2"
+                "&piprop=thumbnail|original&pithumbsize=800&pilicense=any&inprop=url&format=json&formatversion=2"
 
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NoSlop-Android/1.0 (https://github.com/gaborkukucska/NoSlop)")
+                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
                 .build()
 
             val body = client.newCall(request).execute().use { res ->
                 if (!res.isSuccessful) {
                     Logger.warn(TAG, "Wikipedia returned ${res.code}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
                 res.body?.string()
-            } ?: return emptyList()
+            } ?: return SourcePage.failed()
 
             val root = gson.fromJson(body, JsonObject::class.java)
             val pages = root.getAsJsonObject("query")?.getAsJsonArray("pages")
-                ?: return emptyList()
+                ?: return SourcePage.END
 
             val items = mutableListOf<FeedItem>()
             for (element in pages) {
                 try {
                     val obj = element.asJsonObject
-                    fun str(key: String): String? =
-                        obj.get(key)?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
-
                     val pageId = obj.get("pageid")?.takeIf { !it.isJsonNull }?.asString ?: continue
-                    val title = str("title") ?: continue
-                    val extract = str("extract")
-                    val pageUrl = str("fullurl")
+                    val title = obj.str("title") ?: continue
+                    val extract = obj.str("extract")
+                    val pageUrl = obj.str("fullurl")
                         ?: "https://$language.wikipedia.org/?curid=$pageId"
 
-                    val thumb = try {
-                        obj.getAsJsonObject("thumbnail")?.get("source")
-                            ?.takeIf { !it.isJsonNull }?.asString
+                    var thumb = try {
+                        obj.getAsJsonObject("thumbnail")?.get("source")?.takeIf { !it.isJsonNull }?.asString
+                            ?: obj.getAsJsonObject("original")?.get("source")?.takeIf { !it.isJsonNull }?.asString
                     } catch (_: Exception) { null }
+
+                    // Fallback to Wikipedia REST summary API if thumbnail is still missing
+                    if (thumb.isNullOrBlank()) {
+                        try {
+                            val encTitle = java.net.URLEncoder.encode(title.replace(" ", "_"), "UTF-8")
+                            val summaryUrl = "https://$language.wikipedia.org/api/rest_v1/page/summary/$encTitle"
+                            val sumReq = Request.Builder()
+                                .url(summaryUrl)
+                                .header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
+                                .build()
+                            client.newCall(sumReq).execute().use { sumRes ->
+                                if (sumRes.isSuccessful) {
+                                    val sumBody = sumRes.body?.string()
+                                    if (sumBody != null) {
+                                        val sumObj = gson.fromJson(sumBody, JsonObject::class.java)
+                                        thumb = sumObj.getAsJsonObject("thumbnail")?.get("source")?.takeIf { !it.isJsonNull }?.asString
+                                            ?: sumObj.getAsJsonObject("originalimage")?.get("source")?.takeIf { !it.isJsonNull }?.asString
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
 
                     items.add(
                         FeedItem(
@@ -104,11 +133,12 @@ object WikipediaApiClient {
                 }
             }
 
-            Logger.info(TAG, "Wikipedia '$query': ${items.size} articles")
-            items
+            Logger.info(TAG, "Wikipedia '${Logger.redact(query)}': ${items.size} articles" + pageSuffix(page))
+            // Wikipedia names the offset of the next page in "continue" while there is one.
+            SourcePage(items, hasMore = root.getAsJsonObject("continue")?.has("gsroffset") == true)
         } catch (e: Exception) {
             Logger.error(TAG, "Wikipedia request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 }

@@ -32,6 +32,8 @@ fun main() = runBlocking {
     val bridgeOnion = "latzrm6zdbeph5pl2morw5jcgyqmur6t7uxdmoqg3vrvg2hehb7e4oid.onion"
 
     client.onDm = { from, _, text, _, _ -> println("\n[desktop] 📩 DM FROM GABOR (${from.take(12)}…): \"$text\"\n") }
+    // NOSLOP_SEC_F10_V1: a DM is only opened with the key stored for its sender, and this node's one contact is Gabor.
+    client.resolveEncPub = { id -> gabor.encPublicKeyX509B64.takeIf { id == gabor.nodeId } }
 
     client.connect("127.0.0.1", 9876, null)
     println("[desktop] connected to bridge as ${identity.handle} — node ${client.nodeId.take(16)}…")
@@ -40,8 +42,9 @@ fun main() = runBlocking {
     // 1) Tell the bridge to dial Gabor + keep sending the signed connection request.
     scope.launch {
         client.requestDial(gabor)
+        val nonce = randomNonceHex()   // v2: one nonce per request; each probe re-sends it with a fresh timestamp
         repeat(12) {
-            val ok = client.sendConnectionRequest(gabor, bridgeOnion)
+            val ok = client.sendConnectionRequest(gabor, bridgeOnion, nonce)
             println("[desktop] → CONNECTION_REQUEST to Gabor (signed=$ok, attempt ${it + 1})")
             delay(15_000)
         }

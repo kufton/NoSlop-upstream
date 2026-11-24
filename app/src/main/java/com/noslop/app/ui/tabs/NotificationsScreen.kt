@@ -2,6 +2,7 @@ package com.noslop.app.ui.tabs
 
 import com.noslop.app.util.tr
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -30,6 +31,8 @@ import java.util.*
 @Composable
 fun NotificationsScreen(viewModel: NoSlopViewModel, onNavigateToRoute: (String) -> Unit) {
     val notifications by viewModel.allNotifications.collectAsState()
+    val groupChats by viewModel.groupChats.collectAsState()
+    val peers by viewModel.peers.collectAsState()
     var showClearConfirm by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().background(PrimaryBlack)) {
@@ -96,18 +99,46 @@ fun NotificationsScreen(viewModel: NoSlopViewModel, onNavigateToRoute: (String) 
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(notifications, key = { it.id }) { notif ->
+                    val gid = notif.targetRoute?.substringAfter("group_invite/")?.replace(Regex("""-\d{10,}$"""), "")?.trim()
+                    val isGroupJoined = !gid.isNullOrBlank() && groupChats.any { it.groupId == gid }
+                    val isAlreadyContact = !notif.senderPub.isNullOrBlank() && peers.any { it.publicKeyB64 == notif.senderPub && it.isTrusted }
+                    val requester = notif.senderPub?.let { pub -> peers.find { it.publicKeyB64 == pub } }
+
                     NotificationCard(
                         notif = notif,
+                        isGroupJoined = isGroupJoined,
+                        isAlreadyContact = isAlreadyContact,
+                        requester = requester,
+                        viewModel = viewModel,
                         onClick = {
                             viewModel.markNotificationAsRead(notif.id)
-                            if (notif.targetRoute != null) {
+                            if (notif.type == "GROUP_INVITE") {
+                                if (!gid.isNullOrBlank()) {
+                                    if (!isGroupJoined) {
+                                        viewModel.acceptGroupInviteFromNotification(notif.id, gid)
+                                    }
+                                    onNavigateToRoute("group_chat/$gid")
+                                }
+                            } else if (notif.targetRoute != null) {
                                 onNavigateToRoute(notif.targetRoute)
                             }
                         },
                         onAccept = { notifId, senderPub -> viewModel.acceptConnectionFromNotification(notifId, senderPub) },
                         onDecline = { notifId, senderPub -> viewModel.rejectConnectionFromNotification(notifId, senderPub) },
-                        onAcceptGroup = { notifId, targetRoute -> viewModel.acceptGroupInviteFromNotification(notifId, targetRoute) },
-                        onDeclineGroup = { notifId, targetRoute -> viewModel.declineGroupInviteFromNotification(notifId, targetRoute) }
+                        onAcceptGroup = { notifId, targetRoute -> 
+                            if (!gid.isNullOrBlank()) {
+                                viewModel.acceptGroupInviteFromNotification(notifId, gid)
+                                onNavigateToRoute("group_chat/$gid")
+                            }
+                        },
+                        onDeclineGroup = { notifId, targetRoute -> 
+                            viewModel.declineGroupInviteFromNotification(notifId, targetRoute)
+                        },
+                        onOpenGroup = {
+                            if (!gid.isNullOrBlank()) {
+                                onNavigateToRoute("group_chat/$gid")
+                            }
+                        }
                     )
                 }
             }
@@ -122,7 +153,12 @@ fun NotificationCard(
     onAccept: (String, String) -> Unit,
     onDecline: (String, String) -> Unit,
     onAcceptGroup: (String, String?) -> Unit = { _, _ -> },
-    onDeclineGroup: (String, String?) -> Unit = { _, _ -> }
+    onDeclineGroup: (String, String?) -> Unit = { _, _ -> },
+    isGroupJoined: Boolean = false,
+    isAlreadyContact: Boolean = false,
+    onOpenGroup: () -> Unit = {},
+    requester: com.noslop.app.data.Peer? = null,
+    viewModel: NoSlopViewModel? = null
 ) {
     val icon = when (notif.iconType) {
         "dm" -> Icons.Default.Email
@@ -130,6 +166,7 @@ fun NotificationCard(
         "reaction" -> Icons.Default.Favorite
         "handshake" -> Icons.Default.Person
         "group" -> Icons.Default.People
+        "broadcast" -> Icons.Default.Campaign
         else -> Icons.Default.Notifications
     }
 
@@ -189,6 +226,13 @@ fun NotificationCard(
         }
 
         if (notif.type == "CONNECTION_REQUEST") {
+            // D10b: who is asking (name.tag) and the check code to compare before accepting.
+            if (requester != null && viewModel != null && requester.relationship == com.noslop.app.data.PeerRelationship.INCOMING_PENDING) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Column(modifier = Modifier.fillMaxWidth().padding(start = 64.dp)) {
+                    com.noslop.app.ui.components.ConnectionRequestIdentity(peer = requester, viewModel = viewModel)
+                }
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Row(
                 modifier = Modifier
@@ -213,25 +257,44 @@ fun NotificationCard(
             }
         } else if (notif.type == "GROUP_INVITE") {
             Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 64.dp), // align with main text
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Button(
-                    onClick = { onAcceptGroup(notif.id, notif.targetRoute) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
-                    modifier = Modifier.weight(1f)
+            if (isGroupJoined) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 64.dp)
                 ) {
-                    Text("Accept".tr, color = PrimaryBlack, fontWeight = FontWeight.Bold)
+                    OutlinedButton(
+                        onClick = onOpenGroup,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen),
+                        border = BorderStroke(1.dp, AccentGreen),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Joined • Open Chat".tr, fontWeight = FontWeight.Bold)
+                    }
                 }
-                OutlinedButton(
-                    onClick = { onDeclineGroup(notif.id, notif.targetRoute) },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLight),
-                    modifier = Modifier.weight(1f)
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 64.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Decline".tr)
+                    Button(
+                        onClick = { onAcceptGroup(notif.id, notif.targetRoute) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Accept".tr, color = PrimaryBlack, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { onDeclineGroup(notif.id, notif.targetRoute) },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLight),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Decline".tr)
+                    }
                 }
             }
         }

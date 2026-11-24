@@ -32,7 +32,7 @@ class PreferencesRepository(
 
     /** Save the user's selected categories (chosen during onboarding or in settings). */
     suspend fun saveSelectedCategories(categories: List<String>) = withContext(Dispatchers.IO) {
-        val json = com.google.gson.Gson().toJson(categories)
+        val json = com.noslop.app.util.Json.gson.toJson(categories)
         appSettingDao.insertSetting(AppSetting("selected_categories", json))
         Logger.info(TAG, "Saved ${categories.size} user categories")
     }
@@ -45,9 +45,10 @@ class PreferencesRepository(
         val json = appSettingDao.getSetting("selected_categories")
         if (!json.isNullOrBlank()) {
             try {
-                val type = object : com.google.gson.reflect.TypeToken<List<String>>() {}.type
-                return@withContext com.google.gson.Gson().fromJson<List<String>>(json, type)
-            } catch (_: Exception) {}
+                parseStringList(json)?.let { return@withContext it }
+            } catch (e: Exception) {
+                com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored setting 'selected_categories' is unreadable; using the default: ${e.message}")
+            }
         }
         // Fallback: derive from active sources
         feedDao.getActiveSourcesList().mapNotNull { it.category }.distinct()
@@ -57,7 +58,7 @@ class PreferencesRepository(
 
     /** Save user keywords for a specific category (for targeted API searches). */
     suspend fun saveKeywordsForCategory(category: String, keywords: List<String>) = withContext(Dispatchers.IO) {
-        val json = com.google.gson.Gson().toJson(keywords)
+        val json = com.noslop.app.util.Json.gson.toJson(keywords)
         appSettingDao.insertSetting(AppSetting("keywords_$category", json))
     }
 
@@ -66,9 +67,10 @@ class PreferencesRepository(
         val json = appSettingDao.getSetting("keywords_$category")
         if (!json.isNullOrBlank()) {
             try {
-                val type = object : com.google.gson.reflect.TypeToken<List<String>>() {}.type
-                return@withContext com.google.gson.Gson().fromJson<List<String>>(json, type)
-            } catch (_: Exception) {}
+                parseStringList(json)?.let { return@withContext it }
+            } catch (e: Exception) {
+                com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored setting 'keywords_$category' is unreadable; using the default: ${e.message}")
+            }
         }
         emptyList()
     }
@@ -102,7 +104,7 @@ class PreferencesRepository(
 
     /** Save the user's selected music genres. */
     suspend fun saveSelectedMusicGenres(genres: List<String>) = withContext(Dispatchers.IO) {
-        val json = com.google.gson.Gson().toJson(genres)
+        val json = com.noslop.app.util.Json.gson.toJson(genres)
         appSettingDao.insertSetting(AppSetting("selected_music_genres", json))
     }
 
@@ -111,16 +113,17 @@ class PreferencesRepository(
         val json = appSettingDao.getSetting("selected_music_genres")
         if (!json.isNullOrBlank()) {
             try {
-                val type = object : com.google.gson.reflect.TypeToken<List<String>>() {}.type
-                return@withContext com.google.gson.Gson().fromJson<List<String>>(json, type)
-            } catch (_: Exception) {}
+                parseStringList(json)?.let { return@withContext it }
+            } catch (e: Exception) {
+                com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored setting 'selected_music_genres' is unreadable; using the default: ${e.message}")
+            }
         }
         emptyList()
     }
 
     /** Save the user's selected video genres. */
     suspend fun saveSelectedVideoGenres(genres: List<String>) = withContext(Dispatchers.IO) {
-        val json = com.google.gson.Gson().toJson(genres)
+        val json = com.noslop.app.util.Json.gson.toJson(genres)
         appSettingDao.insertSetting(AppSetting("selected_video_genres", json))
     }
 
@@ -129,9 +132,10 @@ class PreferencesRepository(
         val json = appSettingDao.getSetting("selected_video_genres")
         if (!json.isNullOrBlank()) {
             try {
-                val type = object : com.google.gson.reflect.TypeToken<List<String>>() {}.type
-                return@withContext com.google.gson.Gson().fromJson<List<String>>(json, type)
-            } catch (_: Exception) {}
+                parseStringList(json)?.let { return@withContext it }
+            } catch (e: Exception) {
+                com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored setting 'selected_video_genres' is unreadable; using the default: ${e.message}")
+            }
         }
         emptyList()
     }
@@ -160,7 +164,7 @@ class PreferencesRepository(
 
     /** Persist the editable [UserProfile] (display fields, avatar) as JSON. */
     suspend fun saveUserProfile(profile: UserProfile) = withContext(Dispatchers.IO) {
-        val json = com.google.gson.Gson().toJson(profile)
+        val json = com.noslop.app.util.Json.gson.toJson(profile)
         appSettingDao.insertSetting(AppSetting("user_profile", json))
     }
 
@@ -169,10 +173,26 @@ class PreferencesRepository(
         val json = appSettingDao.getSetting("user_profile")
         if (!json.isNullOrBlank()) {
             try {
-                return@withContext com.google.gson.Gson().fromJson(json, UserProfile::class.java)
-            } catch (_: Exception) {}
+                return@withContext com.noslop.app.util.Json.gson.fromJson(json, UserProfile::class.java)
+            } catch (e: Exception) {
+                com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored user profile is unreadable; using an empty profile: ${e.message}")
+            }
         }
         UserProfile() // Default empty profile
+    }
+
+    /** D04: the creator identity's own profile, edited on the Studio page (D10d: blank fields fall back to the personal one). */
+    suspend fun saveCreatorProfile(profile: UserProfile) = withContext(Dispatchers.IO) {
+        appSettingDao.insertSetting(AppSetting(CREATOR_PROFILE_KEY, com.noslop.app.util.Json.gson.toJson(profile)))
+    }
+
+    /** D04: the creator profile; the empty profile until one is set (see [resolveSecondaryProfile]). */
+    suspend fun getCreatorProfile(): UserProfile = withContext(Dispatchers.IO) {
+        parseCreatorProfile(appSettingDao.getSetting(CREATOR_PROFILE_KEY))
+    }
+
+    suspend fun clearCreatorProfile() = withContext(Dispatchers.IO) {
+        appSettingDao.removeSetting(CREATOR_PROFILE_KEY)
     }
 
     // --- Banned Channels ---
@@ -203,6 +223,54 @@ class PreferencesRepository(
         saveBannedChannels(current)
     }
 
+    // --- Banned Mesh Nodes ---
+
+    @androidx.annotation.Keep
+    data class BannedNode(
+        val publicKeyB64: String,
+        val handle: String
+    )
+
+    suspend fun saveBannedNodes(nodes: List<BannedNode>) = withContext(Dispatchers.IO) {
+        val json = com.noslop.app.util.Json.gson.toJson(nodes)
+        appSettingDao.insertSetting(AppSetting("banned_nodes", json))
+    }
+
+    suspend fun getBannedNodes(): List<BannedNode> = withContext(Dispatchers.IO) {
+        val json = appSettingDao.getSetting("banned_nodes") ?: ""
+        if (json.isBlank()) return@withContext emptyList()
+        try {
+            // E2b: an array class, not a TypeToken (see parseStringList). BannedNode is @Keep, so its
+            // field names survive R8.
+            com.noslop.app.util.Json.gson.fromJson(json, Array<BannedNode?>::class.java)?.filterNotNull() ?: emptyList()
+        } catch (e: Exception) {
+            com.noslop.app.debug.Logger.warn("PREFERENCES", "Stored setting 'banned_nodes' is unreadable; no node is banned: ${e.message}")
+            emptyList()
+        }
+    }
+
+    suspend fun banNode(publicKeyB64: String, handle: String) = withContext(Dispatchers.IO) {
+        if (publicKeyB64.isBlank()) return@withContext
+        val current = getBannedNodes().toMutableList()
+        val targetKey = publicKeyB64.trim()
+        if (current.none { it.publicKeyB64 == targetKey }) {
+            current.add(BannedNode(targetKey, handle.trim().ifBlank { "Node" }))
+            saveBannedNodes(current)
+        }
+    }
+
+    suspend fun unbanNode(publicKeyB64: String) = withContext(Dispatchers.IO) {
+        if (publicKeyB64.isBlank()) return@withContext
+        val targetKey = publicKeyB64.trim()
+        val current = getBannedNodes().filter { it.publicKeyB64 != targetKey }
+        saveBannedNodes(current)
+    }
+
+    suspend fun isNodeBanned(publicKeyB64: String): Boolean = withContext(Dispatchers.IO) {
+        if (publicKeyB64.isBlank()) return@withContext false
+        getBannedNodes().any { it.publicKeyB64 == publicKeyB64.trim() }
+    }
+
     // --- Channel Creation Cut-Off Date Settings ---
 
     suspend fun saveChannelCutoffSettings(enabled: Boolean, year: Int, month: Int) = withContext(Dispatchers.IO) {
@@ -217,4 +285,12 @@ class PreferencesRepository(
         val month = appSettingDao.getSetting("channel_cutoff_month")?.toIntOrNull() ?: 1
         Triple(enabled, year, month)
     }
+
+    /**
+     * E2b: a stored JSON list of strings, or null when the stored value is JSON `null`. Parsed through an
+     * array class because `object : TypeToken<List<String>>() {}` loses its type argument when R8 strips
+     * the generic signature of the anonymous class, and then throws on every read (release builds only).
+     */
+    private fun parseStringList(json: String): List<String>? =
+        com.noslop.app.util.Json.gson.fromJson(json, Array<String?>::class.java)?.filterNotNull()
 }

@@ -16,22 +16,38 @@ class PacketVerifierTest {
     private fun handshake(ts: Long, sig: String?) = PeerHandshakePayload(
         id = "h1", fromUserId = pub, fromUsername = "alice", fromDisplayName = "alice.x1",
         fromHomeNode = "bridge.onion", fromEncryptionPublicKey = "encpub", timestamp = ts, signature = sig,
+        requestNonce = "nonce-1", targetUserId = "target", version = 2,
     )
 
     @Test
     fun valid_handshake_passes_tampered_and_unsigned_are_rejected() {
         val ts = 1718900000000L
-        val sig = sign("$pub|alice|bridge.onion|$ts", priv)
+        val sig = sign(handshake(ts, null).canonicalV2(), priv)
         val ok = handshakePacket(pub, "target", handshake(ts, sig), "CONNECTION_REQUEST")
-        assertTrue(verifyPacket(ok), "a correctly signed handshake must verify")
+        assertTrue(verifyPacket(ok), "a correctly signed v2 handshake must verify")
 
         // Tamper the signed content (username) — signature no longer matches.
         val tampered = ok.copy(payload = NetworkPacket.payloadOf(handshake(ts, sig).copy(fromUsername = "mallory"), PeerHandshakePayload.serializer()))
         assertFalse(verifyPacket(tampered), "tampered handshake must be rejected")
 
         // Unsigned handshake — rejected outright (handshakes are required-signed).
-        val unsigned = ok.copy(payload = NetworkPacket.payloadOf(handshake(ts, null), PeerHandshakePayload.serializer()))
+        val unsigned = ok.copy(payload = NetworkPacket.payloadOf(handshake(ts, null), PeerHandshakePayload.serializer()), signature = null)
         assertFalse(verifyPacket(unsigned), "unsigned handshake must be rejected")
+    }
+
+    /** NOSLOP_SEC_F02_V1: the nonce the signature covers is the one that belongs to the packet type. */
+    @Test
+    fun signed_request_cannot_be_turned_into_a_user_handshake_with_an_unsigned_nonce() {
+        val ts = 1718900000500L
+        val sig = sign(handshake(ts, null).canonicalV2(), priv)                 // a CONNECTION_REQUEST, request_nonce = nonce-1
+        val relabelled = handshakePacket(pub, "target", handshake(ts, sig).copy(inReplyToNonce = "victims-pending-nonce"), "USER_HANDSHAKE")
+        assertFalse(verifyPacket(relabelled), "in_reply_to_nonce is not covered by a request's signature")
+
+        val accept = handshake(ts, null).copy(requestNonce = null, inReplyToNonce = "nonce-9")
+        val acceptSig = sign(accept.canonicalV2(), priv)
+        assertTrue(verifyPacket(handshakePacket(pub, "target", accept.copy(signature = acceptSig), "USER_HANDSHAKE")))
+        val swapped = accept.copy(signature = acceptSig, inReplyToNonce = "nonce-other")
+        assertFalse(verifyPacket(handshakePacket(pub, "target", swapped, "USER_HANDSHAKE")), "a changed in_reply_to_nonce must fail")
     }
 
     @Test

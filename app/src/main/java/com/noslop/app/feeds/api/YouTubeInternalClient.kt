@@ -23,44 +23,7 @@ object YouTubeInternalClient {
 
     /** NOSLOP_FEED_RECENCY_V1 — sentinel: the source gave us no usable date. */
     const val UNKNOWN_PUBLISH_DATE = 0L
-    private val PROXY_URL = com.noslop.app.BuildConfig.PROXY_URL
-    private val PROXY_SECRET = com.noslop.app.BuildConfig.PROXY_SECRET
     private const val API_KEY = "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w"
-
-    // --- NOSLOP_YT_COLDSTART_V1 ---
-    private const val PROXY_COOLDOWN_MS = 5 * 60 * 1000L
-
-    @Volatile
-    private var proxyBlockedUntilMs = 0L
-
-    private fun proxyIsCoolingDown(): Boolean = System.currentTimeMillis() < proxyBlockedUntilMs
-
-    private fun notePlayerProxyBlocked(code: Int) {
-        proxyBlockedUntilMs = System.currentTimeMillis() + PROXY_COOLDOWN_MS
-        Logger.warn(TAG, "Proxy returned $code — bypassing it for ${PROXY_COOLDOWN_MS / 60000}m")
-    }
-
-    // --- NOSLOP_PROXY_ATTESTATION_V1 ---
-    // A refusal does not have to be an HTTP error. LOGIN_REQUIRED arrives as a
-    // perfectly successful 200 carrying a playabilityStatus, so the check
-    // above never saw it and the proxy could serve refusals indefinitely
-    // without being marked bad.
-    //
-    // In the 19:11 capture that mattered enormously: ZERO resolves succeeded
-    // before an unrelated 403 happened to trigger the bypass, and all four
-    // that did succeed afterwards were signed for Tor exit IPs — i.e. they had
-    // gone direct. One Cloudflare egress serving every user is now a more
-    // flagged address than a fresh Tor exit, so the proxy has become the cause
-    // of the attestation failures it was built to avoid.
-    private fun notePlayerProxyRefused(clientName: String) {
-        proxyBlockedUntilMs = System.currentTimeMillis() + PROXY_COOLDOWN_MS
-        Logger.warn(
-            TAG,
-            "Proxy returned LOGIN_REQUIRED for $clientName — its egress IP is being " +
-                "attested against. Bypassing it for ${PROXY_COOLDOWN_MS / 60000}m and going " +
-                "direct over Tor."
-        )
-    }
 
     /**
      * Player endpoint. ALWAYS direct, never through the API proxy.
@@ -90,8 +53,89 @@ object YouTubeInternalClient {
     private const val CLIENT_NAME = "WEB"
     private const val CLIENT_VERSION = "2.20240717.01.00"
     
-    private val gson = Gson()
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
+
+    private val urlToStreamId = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val videoStreamNonces = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    // --- NOSLOP_DEAD_SLIDES_V1 ---
+    // Videos YouTube said cannot play over Tor, and until when to believe it. Not permanent: a premiere
+    // starts, a stream ends. Only preloads skip the request, so a tap on Retry always asks again.
+    private const val UNPLAYABLE_TTL_MS = 30 * 60_000L
+    private const val MAX_UNPLAYABLE_REMEMBERED = 500
+    private const val MAX_EXIT_ROTATIONS = 2
+    private const val MAX_PASSES_WITHOUT_STREAM = 2
+    private const val MAX_ERROR_CIRCUITS = 2
+
+    // The client that produced the last stream. See YouTubePlayability.refusalsBeforeRotating.
+    @Volatile
+    private var lastWinningClient: String? = null
+    private val unplayableUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun isKnownUnplayable(videoId: String): Boolean {
+        val until = unplayableUntil[videoId] ?: return false
+        if (until > System.currentTimeMillis()) return true
+        unplayableUntil.remove(videoId)
+        return false
+    }
+
+    private fun rememberUnplayable(videoId: String) {
+        if (unplayableUntil.size >= MAX_UNPLAYABLE_REMEMBERED) unplayableUntil.clear()
+        unplayableUntil[videoId] = System.currentTimeMillis() + UNPLAYABLE_TTL_MS
+    }
+
+    /** A route change: what cannot play over Tor may play on the new route. */
+    fun forgetUnplayable() {
+        unplayableUntil.clear()
+    }
+
+    fun extractVideoId(url: String): String? {
+        if (url.isBlank()) return null
+        val trimmed = url.trim()
+        if (trimmed.length == 11 && !trimmed.contains("/") && !trimmed.contains(".")) return trimmed
+        if (trimmed.startsWith("yt_") && trimmed.length == 14 && !trimmed.contains("/")) return trimmed.removePrefix("yt_")
+        val reg = Regex("(?:v=|/v/|/embed/|youtu\\.be/|/shorts/)([a-zA-Z0-9_-]{11})")
+        val match = reg.find(trimmed)
+        return match?.groupValues?.get(1)
+    }
+
+    fun getStreamIdForUrl(url: String): String? {
+        val directMatch = urlToStreamId[url]
+        if (directMatch != null) return directMatch
+        val extractedId = extractVideoId(url)
+        if (extractedId != null) {
+            val idMatch = urlToStreamId[extractedId]
+            if (idMatch != null) return idMatch
+        }
+        return null
+    }
+
+    fun getStreamNonce(videoId: String): Int {
+        return videoStreamNonces[videoId] ?: 0
+    }
+
+    fun advanceStreamNonce(videoId: String): Int {
+        val next = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 } ?: 1
+        Logger.info(TAG, "Advanced stream nonce for ${Logger.redact(videoId)} to $next to force fresh Tor circuit")
+        return next
+    }
+
+    private fun registerStreamId(url: String, videoId: String, streamId: String) {
+        urlToStreamId[url] = streamId
+        urlToStreamId[videoId] = streamId
+        urlToStreamId["https://www.youtube.com/watch?v=$videoId"] = streamId
+        urlToStreamId["https://youtu.be/$videoId"] = streamId
+        if (urlToStreamId.size > 300) {
+            val iterator = urlToStreamId.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < 100) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+    }
 
     // --- NOSLOP_RESOLVE_BUDGET_V1 ---
     // A player-endpoint call is a small JSON round trip. Inheriting the shared
@@ -101,11 +145,13 @@ object YouTubeInternalClient {
     // retries and redirects, and unlike a coroutine timeout it actually
     // interrupts the blocking socket. Shares the parent's connection pool and
     // dispatcher, so this is not a second client in any meaningful sense.
-    private val playerClient
-        get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
+    private fun playerClient(streamId: String = "yt_default") =
+        com.noslop.app.net.HttpClientProvider.getOrCreateIsolatedMediaClient(streamId)
             .newBuilder()
-            .callTimeout(20, TimeUnit.SECONDS)
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .callTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .build()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -124,26 +170,56 @@ object YouTubeInternalClient {
         return payload
     }
 
-    private fun applyProxyAuthHeaders(builder: Request.Builder, payloadStr: String) {
-        val timestamp = (System.currentTimeMillis() / 1000).toString()
-        val signatureInput = "$timestamp:$payloadStr"
-        val hmacSig = try {
-            val sha256HMAC = javax.crypto.Mac.getInstance("HmacSHA256")
-            val secretKey = javax.crypto.spec.SecretKeySpec(PROXY_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256")
-            sha256HMAC.init(secretKey)
-            val hash = sha256HMAC.doFinal(signatureInput.toByteArray(Charsets.UTF_8))
-            hash.joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) { "" }
+    private fun executeSearchRequest(payloadStr: String): okhttp3.Response? {
+        val requestBody = payloadStr.toRequestBody(jsonMediaType)
+        val hasProxySecret = ProxyAuth.isConfigured
 
-        // NOSLOP_PROXY_SECRET_V1 — sending the HMAC key in cleartext beside the
-        // signature made the signature pointless. Kept behind a flag only so the
-        // client and the Worker can be rolled forward independently; set
-        // NOSLOP_PROXY_LEGACY_SECRET=false once the Worker verifies the HMAC.
-        if (com.noslop.app.BuildConfig.PROXY_SEND_LEGACY_SECRET) {
-            builder.header("X-Proxy-Secret", PROXY_SECRET)
+        if (hasProxySecret) {
+            val reqBuilder = Request.Builder()
+                .url("${ProxyAuth.PROXY_URL}/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
+                .header("X-YouTube-Client-Name", "1")
+                .header("X-YouTube-Client-Version", CLIENT_VERSION)
+                .header("X-Goog-Api-Format-Version", "2")
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .post(requestBody)
+
+            ProxyAuth.applyProxyAuthHeaders(reqBuilder, payloadStr)
+            val request = reqBuilder.build()
+
+            var response: okhttp3.Response? = null
+            try {
+                val probeClient = client.newBuilder()
+                    .callTimeout(8, TimeUnit.SECONDS)
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(6, TimeUnit.SECONDS)
+                    .build()
+                response = probeClient.newCall(request).execute()
+                if (response.isSuccessful) return response
+                response.close()
+            } catch (e: Exception) {
+                Logger.warn(TAG, "Proxy search request threw exception: ${e.message}")
+            }
         }
-        builder.header("X-Proxy-Timestamp", timestamp)
-        builder.header("X-Proxy-Signature", hmacSig)
+
+        // Direct request to YouTube InnerTube search endpoint
+        val directReq = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", CLIENT_VERSION)
+            .header("X-Goog-Api-Format-Version", "2")
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .post(requestBody)
+            .build()
+        return try {
+            client.newCall(directReq).execute()
+        } catch (e: Exception) {
+            Logger.warn(TAG, "Direct YouTube search failed: ${e.message}")
+            null
+        }
     }
 
     /**
@@ -157,53 +233,12 @@ object YouTubeInternalClient {
                 payload.addProperty("params", "EgIIBQ==")
             }
             val payloadStr = payload.toString()
-            val requestBody = payloadStr.toRequestBody(jsonMediaType)
-
-            val reqBuilder = Request.Builder()
-                .url("$PROXY_URL/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
-                .header("X-YouTube-Client-Name", "1")
-                .header("X-YouTube-Client-Version", CLIENT_VERSION)
-                .header("X-Goog-Api-Format-Version", "2")
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", "https://www.youtube.com/")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                .post(requestBody)
-
-            applyProxyAuthHeaders(reqBuilder, payloadStr)
-            val request = reqBuilder.build()
-
-            var response: okhttp3.Response? = null
-            try {
-                response = client.newCall(request).execute()
-            } catch (e: Exception) {
-                Logger.warn(TAG, "Proxy request threw exception: ${e.message}")
-            }
+            val response = executeSearchRequest(payloadStr)
             
-            if (response == null || response.code == 403 || response.code == 429 || response.code == 400 || !response.isSuccessful) {
-                if ((response?.code == 429 || response?.code == 403) && com.noslop.app.net.HttpClientProvider.useTorForClearnet) {
-                    Logger.info(TAG, "Proxy returned HTTP ${response.code} over Tor — requesting new Tor circuit")
-                    com.noslop.app.tor.TorService.requestNewCircuit()
-                }
-
-                val directReq = request.newBuilder()
-                    .url("https://www.youtube.com/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
-                    .removeHeader("X-Proxy-Secret")
-                    .removeHeader("X-Proxy-Timestamp")
-                    .removeHeader("X-Proxy-Signature")
-                    .header("X-YouTube-Client-Name", "1")
-                    .header("X-YouTube-Client-Version", CLIENT_VERSION)
-                    .header("X-Goog-Api-Format-Version", "2")
-                    .header("Origin", "https://www.youtube.com")
-                    .header("Referer", "https://www.youtube.com/")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .build()
-                response?.close()
-                response = client.newCall(directReq).execute()
-            }
-            
-            val bodyStr = response.body?.string() ?: ""
-            if (!response.isSuccessful) {
-                Logger.error(TAG, "Search failed: HTTP ${response.code}, Body: $bodyStr")
+            val bodyStr = response?.body?.string() ?: ""
+            if (response == null || !response.isSuccessful) {
+                // E5s: the body's size only. Search responses echo the query and suggest related ones.
+                Logger.error(TAG, "Search failed: HTTP ${response?.code ?: -1} (${bodyStr.length} bytes)")
                 return@withContext emptyList()
             }
             
@@ -226,55 +261,8 @@ object YouTubeInternalClient {
                     for (item in sectionContents) {
                         val obj = item.asJsonObject
                         val videoRenderer = obj.getAsJsonObject("videoRenderer") ?: continue
-                        
-                        val videoId = videoRenderer.get("videoId")?.asString ?: continue
-                        
-                        val title = videoRenderer.getAsJsonObject("title")
-                            ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
-                            ?.get("text")?.asString ?: continue
-                        
-                        val author = videoRenderer.getAsJsonObject("ownerText")
-                            ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
-                            ?.get("text")?.asString ?: "YouTube"
-                        
-                        val thumbnails = videoRenderer.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails")
-                        val bestThumb = if (thumbnails != null && thumbnails.size() > 0) {
-                            val thumbUrl = thumbnails.get(thumbnails.size() - 1).asJsonObject.get("url").asString
-                            if (thumbUrl.startsWith("//")) "https:$thumbUrl" else thumbUrl
-                        } else {
-                            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                        }
-                        
-                        val lengthText = videoRenderer.getAsJsonObject("lengthText")
-                            ?.get("simpleText")?.asString
-                            ?: videoRenderer.getAsJsonObject("lengthText")
-                                ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
-                                ?.get("text")?.asString ?: "Video"
-                            
-                        val viewsText = videoRenderer.getAsJsonObject("viewCountText")
-                            ?.get("simpleText")?.asString ?: ""
-                            
-                        val publishedTimeText = videoRenderer.getAsJsonObject("publishedTimeText")
-                            ?.get("simpleText")?.asString
-                            ?: videoRenderer.getAsJsonObject("publishedTimeText")
-                                ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
-                                ?.get("text")?.asString
-                                
-                        val publishedAtTime = parseRelativeTime(publishedTimeText)
-
-                        items.add(FeedItem(
-                            id = "yt_$videoId",
-                            sourceId = "api-yt",
-                            title = title,
-                            url = "https://www.youtube.com/watch?v=$videoId",
-                            author = author,
-                            excerpt = "$lengthText • $viewsText",
-                            publishedAt = publishedAtTime,
-                            thumbnailUrl = bestThumb,
-                            mediaUrl = "https://www.youtube.com/watch?v=$videoId",
-                            mediaType = "video",
-                            apiSource = "youtube"
-                        ))
+                        // E5s: read by parseVideoRenderer, which searchVideosPage shares.
+                        items.add(parseVideoRenderer(videoRenderer) ?: continue)
                         
                         if (items.size >= maxResults) break
                     }
@@ -283,71 +271,225 @@ object YouTubeInternalClient {
             }
             
             if (items.isEmpty()) {
-                Logger.warn(TAG, "Parsed 0 videos! Raw body: ${bodyStr.take(1000)}")
+                Logger.warn(TAG, "Parsed 0 videos from ${bodyStr.length} bytes (top-level keys: ${root.keySet().joinToString()})")
             } else {
-                Logger.info(TAG, "Fetched ${items.size} videos from InnerTube proxy for query: $query")
+                // NOSLOP_OPTIONAL_PROXY_V1 — say which way the search went.
+                val route = if (response.request.url.host.equals("www.youtube.com", ignoreCase = true)) "direct" else "proxy"
+                Logger.info(TAG, "Fetched ${items.size} videos from InnerTube search ($route) for query: ${Logger.redact(query)}")
             }
             return@withContext items
             
         } catch (e: Exception) {
-            Logger.error(TAG, "Failed to search InnerTube proxy: ${e.message}")
+            Logger.error(TAG, "InnerTube search failed: ${e.message}")
             return@withContext emptyList()
         }
     }
 
-    suspend fun searchChannels(query: String, maxResults: Int = 10): List<String> = withContext(Dispatchers.IO) {
+    /** One videoRenderer as a FeedItem, or null when it has no id or title. */
+    private fun parseVideoRenderer(videoRenderer: JsonObject): FeedItem? {
+        val videoId = videoRenderer.get("videoId")?.asString ?: return null
+
+        val title = videoRenderer.getAsJsonObject("title")
+            ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
+            ?.get("text")?.asString ?: return null
+
+        val author = videoRenderer.getAsJsonObject("ownerText")
+            ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
+            ?.get("text")?.asString ?: "YouTube"
+
+        ChannelMetadataResolver.rememberChannelId(
+            author,
+            videoRenderer.getAsJsonObject("ownerText")
+                ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
+                ?.getAsJsonObject("navigationEndpoint")
+                ?.getAsJsonObject("browseEndpoint")
+                ?.get("browseId")?.asString
+        )
+
+        val thumbnails = videoRenderer.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails")
+        val bestThumb = if (thumbnails != null && thumbnails.size() > 0) {
+            val thumbUrl = thumbnails.get(thumbnails.size() - 1).asJsonObject.get("url").asString
+            if (thumbUrl.startsWith("//")) "https:$thumbUrl" else thumbUrl
+        } else {
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        }
+
+        val lengthText = videoRenderer.getAsJsonObject("lengthText")
+            ?.get("simpleText")?.asString
+            ?: videoRenderer.getAsJsonObject("lengthText")
+                ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
+                ?.get("text")?.asString ?: "Video"
+
+        val viewsText = videoRenderer.getAsJsonObject("viewCountText")
+            ?.get("simpleText")?.asString ?: ""
+
+        val publishedTimeText = videoRenderer.getAsJsonObject("publishedTimeText")
+            ?.get("simpleText")?.asString
+            ?: videoRenderer.getAsJsonObject("publishedTimeText")
+                ?.getAsJsonArray("runs")?.get(0)?.asJsonObject
+                ?.get("text")?.asString
+
+        val publishedAtTime = parseRelativeTime(publishedTimeText)
+
+        return FeedItem(
+            id = "yt_$videoId",
+            sourceId = "api-yt",
+            title = title,
+            url = "https://www.youtube.com/watch?v=$videoId",
+            author = author,
+            excerpt = "$lengthText • $viewsText",
+            publishedAt = publishedAtTime,
+            thumbnailUrl = bestThumb,
+            mediaUrl = "https://www.youtube.com/watch?v=$videoId",
+            mediaType = "video",
+            apiSource = "youtube"
+        )
+    }
+
+    /**
+     * E5s: one page of a video search, and the token that fetches the next page (null at the end of
+     * the results). [failed]: the request failed, so the same page should be asked for again.
+     */
+    data class VideoSearchPage(
+        val items: List<FeedItem>,
+        val nextPageToken: String?,
+        val failed: Boolean = false
+    )
+
+    /** E5s: InnerTube search params "sort by upload date" (the sp=CAI%3D of a YouTube results URL). */
+    private const val SORT_BY_UPLOAD_DATE = "CAI="
+
+    /**
+     * E5s: one page of a user search. The first page ([pageToken] null) is newest first unless
+     * [newestFirst] is false, with no date limit (unlike [searchVideos] with recentOnly, which the
+     * background interest searches use). Each later page is fetched with the token the previous page
+     * returned and continues the same order.
+     */
+    suspend fun searchVideosPage(
+        query: String,
+        pageToken: String? = null,
+        newestFirst: Boolean = true
+    ): VideoSearchPage = withContext(Dispatchers.IO) {
+        try {
+            val payload = buildPayload(query)
+            if (pageToken != null) {
+                // A continuation request names the page by its token alone.
+                payload.remove("query")
+                payload.addProperty("continuation", pageToken)
+            } else if (newestFirst) {
+                payload.addProperty("params", SORT_BY_UPLOAD_DATE)
+            }
+            val response = executeSearchRequest(payload.toString())
+                ?: return@withContext VideoSearchPage(emptyList(), pageToken, failed = true)
+            val bodyStr = response.use { res ->
+                if (!res.isSuccessful) {
+                    Logger.warn(TAG, "Search page failed: HTTP ${res.code}")
+                    return@withContext VideoSearchPage(emptyList(), pageToken, failed = true)
+                }
+                res.body?.string() ?: ""
+            }
+            if (bodyStr.isEmpty()) return@withContext VideoSearchPage(emptyList(), pageToken, failed = true)
+            val page = parseSearchPage(gson.fromJson(bodyStr, JsonObject::class.java), isContinuation = pageToken != null)
+            Logger.info(TAG, "Search page: ${page.items.size} videos" + (if (page.nextPageToken == null) ", end of results" else ""))
+            page
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.error(TAG, "Search page request failed: ${e.message}")
+            VideoSearchPage(emptyList(), pageToken, failed = true)
+        }
+    }
+
+    /**
+     * E5s: the videos in one search response and the next page's token. The first page lists its
+     * results under contents; a continuation appends them through onResponseReceivedCommands. Either
+     * way the token is in the continuationItemRenderer that follows the results.
+     */
+    internal fun parseSearchPage(root: JsonObject, isContinuation: Boolean): VideoSearchPage {
+        val sections: JsonArray? = if (isContinuation) {
+            root.getAsJsonArray("onResponseReceivedCommands")?.firstNotNullOfOrNull { command ->
+                (command as? JsonObject)?.getAsJsonObject("appendContinuationItemsAction")?.getAsJsonArray("continuationItems")
+            }
+        } else {
+            root.getAsJsonObject("contents")
+                ?.getAsJsonObject("twoColumnSearchResultsRenderer")
+                ?.getAsJsonObject("primaryContents")
+                ?.getAsJsonObject("sectionListRenderer")
+                ?.getAsJsonArray("contents")
+        }
+        val items = mutableListOf<FeedItem>()
+        var next: String? = null
+        for (section in sections ?: JsonArray()) {
+            val obj = section as? JsonObject ?: continue
+            obj.getAsJsonObject("continuationItemRenderer")?.let { renderer ->
+                next = renderer.getAsJsonObject("continuationEndpoint")
+                    ?.getAsJsonObject("continuationCommand")
+                    ?.get("token")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?.takeIf { it.isNotBlank() }
+            }
+            val contents = obj.getAsJsonObject("itemSectionRenderer")?.getAsJsonArray("contents") ?: continue
+            for (element in contents) {
+                val videoRenderer = (element as? JsonObject)?.getAsJsonObject("videoRenderer") ?: continue
+                val item = try { parseVideoRenderer(videoRenderer) } catch (_: Exception) { null } ?: continue
+                items.add(item)
+            }
+        }
+        return VideoSearchPage(items.distinctBy { it.id }, next)
+    }
+
+    /** One channel in the results of a channel search. */
+    private data class ChannelResult(val title: String, val channelId: String?)
+
+    suspend fun searchChannels(query: String, maxResults: Int = 10): List<String> =
+        searchChannelResults(query, maxResults).map { it.title }
+
+    /** The id of the channel named exactly [name], from a channel search, or null. */
+    suspend fun findChannelId(name: String): String? =
+        searchChannelResults(name, 5).firstOrNull { it.title.equals(name.trim(), ignoreCase = true) }?.channelId
+
+    /** When a channel was created, from its own feed, or null when that can't be read. */
+    suspend fun channelCreatedAt(channelId: String): Long? = withContext(Dispatchers.IO) {
+        try {
+            val request = okhttp3.Request.Builder()
+                .url("https://www.youtube.com/feeds/videos.xml?channel_id=" + java.net.URLEncoder.encode(channelId, "UTF-8"))
+                .build()
+            com.noslop.app.net.HttpClientProvider.activeClearnetClient.newCall(request).execute().use { res ->
+                if (res.isSuccessful) parseChannelCreated(res.body?.string().orEmpty()) else null
+            }
+        } catch (e: Exception) {
+            Logger.debug(TAG, "Channel feed request failed: ${e.message}")
+            null
+        }
+    }
+
+    /** A channel's Atom feed carries the channel's creation time as the feed's own `published` date. */
+    internal fun parseChannelCreated(feed: String): Long? {
+        val raw = Regex("<published>([^<]+)</published>").find(feed.substringBefore("<entry>"))?.groupValues?.get(1)?.trim()
+            ?: return null
+        return try {
+            java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).parse(raw)?.time
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun searchChannelResults(query: String, maxResults: Int): List<ChannelResult> = withContext(Dispatchers.IO) {
         try {
             val payload = buildPayload(query)
             payload.addProperty("params", "EgIQAg==") 
             val payloadStr = payload.toString()
-            val requestBody = payloadStr.toRequestBody(jsonMediaType)
-            val requestBuilder = Request.Builder()
-                .url("$PROXY_URL/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
-                .header("X-YouTube-Client-Name", "1")
-                .header("X-YouTube-Client-Version", CLIENT_VERSION)
-                .header("X-Goog-Api-Format-Version", "2")
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", "https://www.youtube.com/")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                .post(requestBody)
-
-            applyProxyAuthHeaders(requestBuilder, payloadStr)
-            val request = requestBuilder.build()
-
-            var response: okhttp3.Response? = null
-            try {
-                response = client.newCall(request).execute()
-            } catch (e: Exception) {
-                Logger.warn(TAG, "Channel proxy request threw exception: ${e.message}")
-            }
+            val response = executeSearchRequest(payloadStr)
             
-            if (response == null || response.code == 403 || response.code == 429 || response.code == 400 || !response.isSuccessful) {
-                val directReq = request.newBuilder()
-                    .url("https://www.youtube.com/youtubei/v1/search?key=$API_KEY&prettyPrint=false")
-                    .removeHeader("X-Proxy-Secret")
-                    .removeHeader("X-Proxy-Timestamp")
-                    .removeHeader("X-Proxy-Signature")
-                    .header("X-YouTube-Client-Name", "1")
-                    .header("X-YouTube-Client-Version", CLIENT_VERSION)
-                    .header("X-Goog-Api-Format-Version", "2")
-                    .header("Origin", "https://www.youtube.com")
-                    .header("Referer", "https://www.youtube.com/")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .build()
-                response?.close()
-                response = client.newCall(directReq).execute()
-            }
-            
-            val bodyStr = response.body?.string() ?: ""
-            if (!response.isSuccessful) {
-                Logger.error(TAG, "Channel search failed: HTTP ${response.code}, Body: $bodyStr")
+            val bodyStr = response?.body?.string() ?: ""
+            if (response == null || !response.isSuccessful) {
+                Logger.error(TAG, "Channel search failed: HTTP ${response?.code ?: -1} (${bodyStr.length} bytes)")
                 return@withContext emptyList()
             }
             
             if (bodyStr.isEmpty()) return@withContext emptyList()
             val root = gson.fromJson(bodyStr, JsonObject::class.java)
             
-            val channels = mutableListOf<String>()
+            val channels = mutableListOf<ChannelResult>()
             
             val primaryContents = root.getAsJsonObject("contents")
                 ?.getAsJsonObject("twoColumnSearchResultsRenderer")
@@ -367,7 +509,7 @@ object YouTubeInternalClient {
                         val title = channelRenderer.getAsJsonObject("title")
                             ?.get("simpleText")?.asString ?: continue
                             
-                        channels.add(title)
+                        channels.add(ChannelResult(title, channelRenderer.get("channelId")?.asString))
                         
                         if (channels.size >= maxResults) break
                     }
@@ -375,7 +517,7 @@ object YouTubeInternalClient {
                 }
             }
             
-            Logger.info(TAG, "Found ${channels.size} channels for query: $query")
+            Logger.info(TAG, "Found ${channels.size} channels for query: ${Logger.redact(query)}")
             return@withContext channels
             
         } catch (e: Exception) {
@@ -384,10 +526,6 @@ object YouTubeInternalClient {
         }
     }
     
-    suspend fun getTrendingVideos(sourceId: String = "api-yt-trending"): List<FeedItem> {
-        return searchVideos("trending latest")
-    }
-
     data class InnerTubeClientConfig(
         val clientName: String,
         val clientId: String,
@@ -475,15 +613,8 @@ object YouTubeInternalClient {
         return payload
     }
 
-    // --- NOSLOP_GEO_LOCK_V1 ---
-    private val GEO_LOCK_PATTERN = Regex("[?&]gcr=([a-zA-Z]{2})(?:&|$)")
-
-    // --- NOSLOP_EXIT_LOTTERY_V1 ---
-    // Two different InnerTube clients refused from the same circuit is not a
-    // coincidence about those two clients: they are asking from the same
-    // address, so it is the exit that is gated. Asking the remaining three
-    // costs ~40s and cannot succeed.
-    private const val EXIT_BLOCKED_THRESHOLD = 2
+    // Evaluate up to 4 configs before advancing circuit nonce (ensures ANDROID_VR format 18 is evaluated)
+    private const val EXIT_BLOCKED_THRESHOLD = 4
 
     private fun extractFormatStreamUrl(obj: JsonObject): Pair<String, Int>? {
         val itag = obj.get("itag")?.asInt ?: 18
@@ -544,49 +675,56 @@ object YouTubeInternalClient {
         return null
     }
 
-    // --- NOSLOP_TOR_SIZE_CEILING_V1 ---
-    // Three relays deep, a 1.8GB progressive file is not a slow download, it
-    // is an impossible one — and accepting it burns the entire resolve budget
-    // finding that out. The 16:09 capture handed ExoPlayer 1806MB, 402MB and
-    // 149MB streams in a row, every one of which sat at bufPos=0 forever.
-    private const val TOR_STREAM_SIZE_CEILING_BYTES = 250L * 1024L * 1024L
 
-    private fun exceedsTorSizeCeiling(obj: JsonObject): Boolean {
-        val contentLength = obj.get("contentLength")?.asString?.toLongOrNull() ?: return false
-        return contentLength > TOR_STREAM_SIZE_CEILING_BYTES
-    }
 
     private fun extractUrlFromPlayerResponse(root: JsonObject, quality: String): String? {
         val streamingData = root.getAsJsonObject("streamingData") ?: return null
         val isTor = com.noslop.app.net.HttpClientProvider.useTorForClearnet
 
-        // 1. Progressive formats. These are the ONLY entries in a player
-        //    response that carry video and audio in one stream.
+        // 1. Progressive formats (single muxed stream, e.g. itag 18 / 22).
         val formats = streamingData.getAsJsonArray("formats")
         if (formats != null && formats.size() > 0) {
             val valid = formats.mapNotNull { element ->
                 val obj = element.asJsonObject ?: return@mapNotNull null
-                if (isTor && exceedsTorSizeCeiling(obj)) return@mapNotNull null
-                extractFormatStreamUrl(obj)
+                val pair = extractFormatStreamUrl(obj) ?: return@mapNotNull null
+                if (isTor) {
+                    val clen = obj.get("contentLength")?.asString?.toLongOrNull()
+                        ?: Regex("[?&]clen=(\\d+)").find(pair.first)?.groupValues?.get(1)?.toLongOrNull()
+                    // Format 18 (360p muxed) is already the lowest bitrate video format YouTube provides.
+                    // Allow up to 800MB (approx. 3.5 hours of 360p video) so normal full-length videos don't fail.
+                    val maxAllowedBytes = if (pair.second == 18) 800L * 1024 * 1024 else 400L * 1024 * 1024
+                    if (clen != null && clen > maxAllowedBytes) {
+                        Logger.warn(TAG, "Skipping stream format (itag=${pair.second}, size=${clen / (1024 * 1024)}MB) exceeding ${maxAllowedBytes / (1024 * 1024)}MB Tor ceiling")
+                        return@mapNotNull null
+                    }
+                    if (pair.first.contains("gcr=ir", ignoreCase = true) || pair.first.contains("gcr=sy", ignoreCase = true) || pair.first.contains("gcr=cu", ignoreCase = true)) {
+                        Logger.warn(TAG, "Skipping restricted geo-locked stream format (itag=${pair.second}) over Tor")
+                        return@mapNotNull null
+                    }
+                }
+                pair
             }
             if (valid.isNotEmpty()) {
-                val chosen = when (quality) {
-                    "low" -> valid.firstOrNull { it.second == 18 } ?: valid.first()
-                    "medium" -> valid.firstOrNull { it.second == 22 } ?: valid.firstOrNull { it.second == 18 } ?: valid.first()
-                    // Prefer 18 over an arbitrary last entry: it is the small,
-                    // Tor-friendly 360p muxed format that every working capture
-                    // in this project has used.
+                val chosen = when {
+                    isTor && quality != "high" -> valid.firstOrNull { it.second == 18 } ?: valid.firstOrNull { it.second == 22 } ?: valid.first()
+                    quality == "low" -> valid.firstOrNull { it.second == 18 } ?: valid.first()
+                    quality == "medium" -> valid.firstOrNull { it.second == 22 } ?: valid.firstOrNull { it.second == 18 } ?: valid.first()
                     else -> valid.firstOrNull { it.second == 22 } ?: valid.firstOrNull { it.second == 18 } ?: valid.last()
                 }
                 return chosen.first
             }
         }
 
-        // 2. HLS. Muxed and adaptive-bitrate, which suits a Tor circuit better
-        //    than any fixed-rate progressive file. media3-exoplayer-hls is on
-        //    the classpath, so this plays natively.
+        // 2. HLS. Muxed and adaptive-bitrate fallback (skip live broadcast manifests over Tor to prevent ERROR_CODE_BEHIND_LIVE_WINDOW).
         val hlsUrl = streamingData.get("hlsManifestUrl")?.asString
         if (!hlsUrl.isNullOrBlank()) {
+            val isLiveHls = hlsUrl.contains("yt_live_broadcast", ignoreCase = true) ||
+                            hlsUrl.contains("playlist_type/DVR", ignoreCase = true) ||
+                            hlsUrl.contains("/source/yt_live", ignoreCase = true)
+            if (isTor && isLiveHls) {
+                Logger.warn(TAG, "Skipping live HLS stream over Tor (unsupported circuit latency)")
+                return null
+            }
             Logger.info(TAG, "Using HLS manifest — muxed and adaptive bitrate")
             return hlsUrl
         }
@@ -633,6 +771,10 @@ object YouTubeInternalClient {
     // longer spends 45s losing to the same exit twice over.
     private val playerResolveGate = kotlinx.coroutines.sync.Semaphore(3)
 
+    // --- NOSLOP_PRELOAD_TARGETS_V1 ---
+    // Preloads may hold two of those three slots, so the slide on screen always has one.
+    private val speculativeResolveGate = kotlinx.coroutines.sync.Semaphore(2)
+
     // --- NOSLOP_RESOLVE_BUDGET_V1 ---
     // The gate above is correct while the network works and actively harmful
     // when it does not. With a 60s connect timeout, one resolve could hold a
@@ -641,6 +783,7 @@ object YouTubeInternalClient {
     // work are now bounded: a slide either gets an answer promptly or gets a
     // clean "no", which the UI can show with a Retry button.
     private const val RESOLVE_QUEUE_WAIT_MS = 20_000L
+    private const val SPECULATIVE_WAIT_MS = 15_000L
 
     // --- NOSLOP_INNERTUBE_CLIENTS_V1 ---
     // Was 45s, sized for a two-client roster. Five clients need more headroom,
@@ -651,29 +794,52 @@ object YouTubeInternalClient {
     // ceiling.
     private const val RESOLVE_BUDGET_MS = 60_000L
 
-    suspend fun resolveStreamUrl(videoId: String, quality: String = "high"): String? {
-        val gotPermit = kotlinx.coroutines.withTimeoutOrNull(RESOLVE_QUEUE_WAIT_MS) {
+    suspend fun resolveStreamUrl(videoId: String, quality: String = "high", canRotateCircuit: Boolean = true): String? {
+        if (canRotateCircuit) return resolveWithPermit(videoId, quality, canRotateCircuit)
+        if (isKnownUnplayable(videoId)) return null
+        val gotSlot = kotlinx.coroutines.withTimeoutOrNull(SPECULATIVE_WAIT_MS) {
+            speculativeResolveGate.acquire()
+            true
+        } ?: false
+        if (!gotSlot) {
+            Logger.info(TAG, "Preload slots busy, skipping ${Logger.redact(videoId)} for now")
+            return null
+        }
+        try {
+            return resolveWithPermit(videoId, quality, canRotateCircuit)
+        } finally {
+            speculativeResolveGate.release()
+        }
+    }
+
+    private suspend fun resolveWithPermit(videoId: String, quality: String, canRotateCircuit: Boolean): String? {
+        val waitTimeoutMs = if (!canRotateCircuit) 15000L else RESOLVE_QUEUE_WAIT_MS
+        val gotPermit = kotlinx.coroutines.withTimeoutOrNull(waitTimeoutMs) {
             playerResolveGate.acquire()
             true
         } ?: false
 
         if (!gotPermit) {
-            Logger.warn(
-                TAG,
-                "Gave up waiting ${RESOLVE_QUEUE_WAIT_MS / 1000}s for a resolve slot for $videoId — " +
-                    "earlier resolves are still stuck. Reporting unavailable rather than queueing."
-            )
+            if (canRotateCircuit) {
+                Logger.warn(
+                    TAG,
+                    "Gave up waiting ${RESOLVE_QUEUE_WAIT_MS / 1000}s for a resolve slot for ${Logger.redact(videoId)} — " +
+                        "earlier resolves are still stuck. Reporting unavailable rather than queueing."
+                )
+            } else {
+                Logger.info(TAG, "Preload resolve slot busy — yielding to active video for ${Logger.redact(videoId)}")
+            }
             return null
         }
 
         try {
             val resolved = kotlinx.coroutines.withTimeoutOrNull(RESOLVE_BUDGET_MS) {
-                resolveStreamUrlInner(videoId, quality)
+                resolveStreamUrlInner(videoId, quality, canRotateCircuit)
             }
             if (resolved == null) {
                 Logger.warn(
                     TAG,
-                    "Resolve budget of ${RESOLVE_BUDGET_MS / 1000}s exhausted for $videoId"
+                    "Resolve budget of ${RESOLVE_BUDGET_MS / 1000}s exhausted for ${Logger.redact(videoId)}"
                 )
             }
             return resolved
@@ -682,13 +848,11 @@ object YouTubeInternalClient {
         }
     }
 
-    private suspend fun resolveStreamUrlInner(videoId: String, quality: String): String? = withContext(Dispatchers.IO) {
+    private suspend fun resolveStreamUrlInner(videoId: String, quality: String, canRotateCircuit: Boolean): String? = withContext(Dispatchers.IO) {
         val isTor = com.noslop.app.net.HttpClientProvider.useTorForClearnet
 
-        // --- NOSLOP_GEO_LOCK_V1 ---
-        // Holds a URL that resolved fine but is pinned to a country we will not
-        // be fetching from. Used only as a last resort, after the failover.
-        var geoLockedFallback: String? = null
+        // Stream isolation guarantees the resolving exit IP matches media playback,
+        // so streams are valid regardless of geographical region tags.
         
         // --- NOSLOP_INNERTUBE_CLIENTS_V1 ---
         // The 14:31 capture resolved ZERO streams: ANDROID returned
@@ -723,7 +887,7 @@ object YouTubeInternalClient {
         // and the network is demonstrably fine, compare this list against
         // theirs before doing anything else. Re-check the ordering against a
         // fresh capture at the same time: which client answers changes.
-        val configs = listOf(
+        val configs = YouTubePlayability.winnerFirst(listOf(
             InnerTubeClientConfig("ANDROID", "3", "21.26.364", "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"),
             InnerTubeClientConfig(
                 "TVHTML5", "7", "7.20250312.16.00",
@@ -738,32 +902,33 @@ object YouTubeInternalClient {
                 "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             ),
             InnerTubeClientConfig("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "85", "2.0", "Mozilla/5.0 (PlayStation; PlayStation 4/12.02) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15")
-        )
+        )) { it.clientName == lastWinningClient }
         
+        var streamNonce = videoStreamNonces.getOrPut(videoId) { 0 }
         var attempt = 0
-        // --- NOSLOP_NEWNYM_COOLDOWN_V1 ---
-        // Was 4. With rotations now gated to one per minute, attempts 3 and 4
-        // could only ever re-ask the same exit that just refused us, while
-        // still spending eight more requests against the shared rate limit.
-        val maxAttempts = if (isTor) 2 else 1
+        // Most exits are blocked, and a circuit that fails on the first client costs about 3 s, so more
+        // of them fit in the budget than the six that used to take the whole client list each.
+        val maxAttempts = if (isTor) 8 else 1
+        var exitRotations = 0
+        var passesWithoutStream = 0
+        var errorCircuits = 0
 
         while (attempt < maxAttempts) {
             attempt++
-            // --- NOSLOP_EXIT_LOTTERY_V1 ---
-            // Reset per attempt: after a successful rotation we are on a new
-            // exit and it deserves a clean slate.
+            val currentStreamId = if (isTor) "yt_${videoId}_$streamNonce" else videoId
+            val activePlayerClient = playerClient(currentStreamId)
             var refusedThisAttempt = 0
+            var answeredWithoutStream = 0
             for (config in configs) {
+                if (!kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive.let { it == null || it }) {
+                    Logger.info(TAG, "resolveStreamUrl cancelled for ${Logger.redact(videoId)} (slide swiped away)")
+                    return@withContext null
+                }
                 try {
                     val payload = buildPlayerPayload(videoId, config)
                     val payloadStr = payload.toString()
                     val requestBody = payloadStr.toRequestBody(jsonMediaType)
 
-                    // NOSLOP_PLAYER_IP_LOCK_V1 — player calls no longer go through the
-                    // proxy at all, so the proxy-refusal retry paths below are dead for
-                    // this endpoint. Left in place rather than deleted: they are the
-                    // right behaviour if a player call is ever proxied again.
-                    val usingProxy = false
                     val requestBuilder = Request.Builder()
                         .url(playerEndpoint())
                         .header("Content-Type", "application/json")
@@ -771,7 +936,6 @@ object YouTubeInternalClient {
                         .header("X-YouTube-Client-Version", config.clientVersion)
                         .header("X-Goog-Api-Format-Version", "2")
                         .header("User-Agent", config.userAgent)
-                        .header("Connection", "close") // Force OkHttp to drop socket so Tor can route new circuits
                         .post(requestBody)
 
                     if (config.clientName.contains("TV") || config.clientName.contains("WEB") || config.clientName.contains("EMBED")) {
@@ -779,29 +943,7 @@ object YouTubeInternalClient {
                         requestBuilder.header("Referer", "https://www.youtube.com/")
                     }
 
-                    if (usingProxy) {
-                        applyProxyAuthHeaders(requestBuilder, payloadStr)
-                    }
-
-                    var response = playerClient.newCall(requestBuilder.build()).execute()
-                    // --- NOSLOP_PROXY_ATTESTATION_V1 ---
-                    // requestBuilder is mutable and the branch below repoints it at
-                    // youtube.com. Without this flag the LOGIN_REQUIRED handler further
-                    // down would "retry directly" a request that is already direct, and
-                    // blame the proxy for a refusal the proxy had no part in.
-                    var wentDirectAlready = false
-                    if (usingProxy && (response.code == 403 || response.code == 429 || response.code == 400)) {
-                        notePlayerProxyBlocked(response.code)
-                        wentDirectAlready = true
-                        val directReqBuilder = requestBuilder
-                            .url("https://www.youtube.com/youtubei/v1/player?key=$API_KEY&prettyPrint=false")
-                            .removeHeader("X-Proxy-Secret")
-                            .removeHeader("X-Proxy-Timestamp")
-                            .removeHeader("X-Proxy-Signature")
-                            
-                        response.close()
-                        response = playerClient.newCall(directReqBuilder.build()).execute()
-                    }
+                    var response = activePlayerClient.newCall(requestBuilder.build()).execute()
                     
                     if (response.isSuccessful) {
                         val bodyStr = response.body?.string()
@@ -809,138 +951,81 @@ object YouTubeInternalClient {
                             val root = gson.fromJson(bodyStr, JsonObject::class.java)
                             val playability = root.getAsJsonObject("playabilityStatus")?.get("status")?.asString
                             
+                            val reason = root.getAsJsonObject("playabilityStatus")?.get("reason")?.asString ?: ""
+                            val isAgeOrPrivate = YouTubePlayability.isAgeOrPrivate(reason)
+                            val isLiveStream = YouTubePlayability.isBroadcastingNow(
+                                isLive = root.getAsJsonObject("videoDetails")?.get("isLive")?.asBoolean == true,
+                                hasLiveStreamability = root.getAsJsonObject("playabilityStatus")?.has("liveStreamability") == true
+                            )
+                            // --- NOSLOP_DEAD_SLIDES_V1 ---
+                            // "Not available in your country" is about this exit, not the video.
+                            if (isTor && playability == "UNPLAYABLE" && YouTubePlayability.isExitDependent(reason) && exitRotations < MAX_EXIT_ROTATIONS) {
+                                exitRotations++
+                                Logger.info(TAG, "Exit refused ${Logger.redact(videoId)} ($reason) — trying another circuit")
+                                response.close()
+                                streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
+                                break
+                            }
+                            if (playability == "LIVE_STREAM_OFFLINE" || playability == "UNPLAYABLE" || isAgeOrPrivate || (isTor && isLiveStream)) {
+                                Logger.warn(TAG, "Video ${Logger.redact(videoId)} is unplayable over Tor ($playability / $reason / isLive=$isLiveStream). Bailing immediately.")
+                                if (isTor) rememberUnplayable(videoId)
+                                response.close()
+                                return@withContext null
+                            }
+
                             if (playability == "OK") {
                                 val url = extractUrlFromPlayerResponse(root, quality)
                                 if (url != null) {
-                                    // --- NOSLOP_GEO_LOCK_V1 ---
-                                    // A `gcr=<cc>` parameter pins the URL to the country of the
-                                    // IP that made THIS player request — the API proxy's egress.
-                                    // The bytes are then fetched over a Tor exit that is almost
-                                    // certainly elsewhere, and googlevideo answers 403. In the
-                                    // 13:40 capture the single hard 403 (t2at-KjlfgQ) was also
-                                    // the single URL carrying gcr=ch; nothing without gcr 403'd.
-                                    // So: keep it aside, try another client first.
-                                    val geoLock = GEO_LOCK_PATTERN.find(url)?.groupValues?.get(1)
-                                    if (geoLock != null && isTor) {
-                                        Logger.warn(
-                                            TAG,
-                                            "${config.clientName} returned a stream for $videoId " +
-                                                "geo-locked to '$geoLock' — it was signed for the API " +
-                                                "proxy's country and will 403 when fetched over a Tor " +
-                                                "exit elsewhere. Trying another route first."
-                                        )
-                                        if (geoLockedFallback == null) geoLockedFallback = url
-                                        response.close()
-                                        continue
-                                    }
-                                    Logger.info(TAG, "Resolved direct video stream using ${config.clientName} for $videoId")
+                                    Logger.info(TAG, "Resolved direct video stream using ${config.clientName} (circuit: $currentStreamId) for ${Logger.redact(videoId)}")
+                                    lastWinningClient = config.clientName
+                                    registerStreamId(url, videoId, currentStreamId)
                                     response.close()
                                     return@withContext url
                                 } else {
                                     Logger.warn(TAG, "No URL found in player response for ${config.clientName} despite OK status")
+                                    answeredWithoutStream++
                                 }
                             } else if ((playability == "LOGIN_REQUIRED" || playability == "UNPLAYABLE" || playability == "ERROR") && isTor) {
-                                // --- NOSLOP_PROXY_ATTESTATION_V1 ---
-                                // LOGIN_REQUIRED is the attestation gate, not a blocked
-                                // exit — the wording below is kept only because it is
-                                // what existing log-reading habits search for. When the
-                                // refusal came through the proxy, the single most likely
-                                // fix is to ask the same client again WITHOUT it, since
-                                // the proxy's shared egress is the more flagged address.
-                                if (playability == "LOGIN_REQUIRED" && usingProxy && !wentDirectAlready) {
-                                    notePlayerProxyRefused(config.clientName)
-                                    response.close()
-                                    val retryDirect = requestBuilder
-                                        .url("https://www.youtube.com/youtubei/v1/player?key=$API_KEY&prettyPrint=false")
-                                        .removeHeader("X-Proxy-Secret")
-                                        .removeHeader("X-Proxy-Timestamp")
-                                        .removeHeader("X-Proxy-Signature")
-                                        .build()
-                                    val directResponse = playerClient.newCall(retryDirect).execute()
-                                    val directBody = if (directResponse.isSuccessful) directResponse.body?.string() else null
-                                    directResponse.close()
-                                    if (!directBody.isNullOrBlank()) {
-                                        val directRoot = gson.fromJson(directBody, JsonObject::class.java)
-                                        val directStatus =
-                                            directRoot.getAsJsonObject("playabilityStatus")?.get("status")?.asString
-                                        if (directStatus == "OK") {
-                                            val directUrl = extractUrlFromPlayerResponse(directRoot, quality)
-                                            if (directUrl != null) {
-                                                Logger.info(
-                                                    TAG,
-                                                    "Resolved direct video stream using ${config.clientName} " +
-                                                        "for $videoId (direct over Tor, proxy refused)"
-                                                )
-                                                return@withContext directUrl
-                                            }
-                                        }
-                                        Logger.warn(
-                                            TAG,
-                                            "Direct-over-Tor retry for ${config.clientName} also returned " +
-                                                "${directStatus ?: "no status"} — this one is genuinely gated."
-                                        )
-                                    }
-                                    continue
-                                }
-                                Logger.warn(TAG, "Video unplayable for ${config.clientName} (Status: $playability). Tor exit likely blocked.")
+                                Logger.warn(TAG, "Video unplayable for ${config.clientName} (Status: $playability). Circuit $currentStreamId likely blocked.")
                                 response.close()
 
-                                // --- NOSLOP_EXIT_LOTTERY_V1 ---
-                                // The 19:28 capture is bimodal: a resolve either succeeds
-                                // on the first client in a few seconds, or every client is
-                                // refused and it burns the full 60s budget. Nothing in
-                                // between, and no case of a later client rescuing an
-                                // earlier refusal. So once two clients have been refused,
-                                // the remaining ones are a guaranteed ~40s of waste.
-                                //
-                                // A different exit is the only thing that can actually
-                                // help, so try for one; if rotation is refused, stop and
-                                // let the failover have the remaining budget.
+                                // If this circuit's exit is gated with LOGIN_REQUIRED, advance stream isolation nonce
+                                // so the next attempt automatically routes over a brand new circuit without SIGNAL NEWNYM.
                                 if (playability == "LOGIN_REQUIRED") {
                                     refusedThisAttempt++
-                                    if (refusedThisAttempt >= EXIT_BLOCKED_THRESHOLD) {
+                                    val refusalsAllowed = if (errorCircuits >= MAX_ERROR_CIRCUITS) {
+                                        EXIT_BLOCKED_THRESHOLD
+                                    } else {
+                                        YouTubePlayability.refusalsBeforeRotating(attempt, EXIT_BLOCKED_THRESHOLD)
+                                    }
+                                    if (refusedThisAttempt >= refusalsAllowed) {
                                         Logger.warn(
                                             TAG,
-                                            "$refusedThisAttempt clients refused on the same circuit for " +
-                                                "$videoId — this is the exit being gated, not the clients. " +
-                                                "Skipping the remaining ${configs.size - refusedThisAttempt}."
+                                            "$refusedThisAttempt clients refused on circuit $currentStreamId for " +
+                                                "${Logger.redact(videoId)} — advancing stream isolation nonce to escape to a fresh circuit."
                                         )
-                                        val rotatedAway = com.noslop.app.tor.TorService.requestNewCircuit()
-                                        if (rotatedAway) {
-                                            client.connectionPool.evictAll()
-                                            kotlinx.coroutines.delay(2000L)
-                                        } else {
-                                            attempt = maxAttempts
-                                        }
+                                        streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
+                                        break
+                                    }
+                                }
+
+                                // --- NOSLOP_DEAD_SLIDES_V1 ---
+                                // A video that no longer exists answers ERROR from every exit: one took six
+                                // circuits and 30 s in a capture. Try one more circuit, then let the other
+                                // clients answer before calling it dead, in case it is the client that broke.
+                                if (playability == "ERROR" && config == configs.first()) {
+                                    errorCircuits++
+                                    if (errorCircuits < MAX_ERROR_CIRCUITS && attempt < maxAttempts) {
+                                        streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
                                         break
                                     }
                                 }
 
                                 if (config == configs.last() && attempt < maxAttempts) {
-                                    Logger.info(TAG, "All clients failed. Rotating Tor circuit to bypass IP block...")
-                                    // --- NOSLOP_ROTATION_AWARE_RETRY_V1 ---
-                                    // The return value used to be discarded. Since the
-                                    // round-2 rate limit this call usually returns false,
-                                    // and retrying every client against the SAME exit
-                                    // reproduces the identical LOGIN_REQUIRED — roughly 20s
-                                    // of guaranteed failure per video, spent holding a
-                                    // resolve permit that other slides are queued behind.
-                                    // If the route did not change there is nothing to
-                                    // retry: go to the failover.
-                                    val rotated = com.noslop.app.tor.TorService.requestNewCircuit()
-                                    if (!rotated) {
-                                        Logger.info(
-                                            TAG,
-                                            "Circuit was not rotated — a retry would hit the same exit. " +
-                                                "Going straight to the Invidious/Piped failover for $videoId."
-                                        )
-                                        attempt = maxAttempts
-                                    } else {
-                                        client.connectionPool.evictAll() // Evict stale connections from pool!
-                                        kotlinx.coroutines.delay(2000L) // Give Tor time to build the new circuit
-                                    }
+                                    streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
                                 }
-                                continue // Try TVHTML5 before giving up on this attempt!
+
+                                continue
                             } else {
                                 Logger.warn(TAG, "Video unplayable for ${config.clientName}. Status: $playability")
                             }
@@ -950,25 +1035,42 @@ object YouTubeInternalClient {
                     }
                     response.close()
                 } catch (e: Exception) {
+                    val isTimeout = e is java.net.SocketTimeoutException || e.message?.contains("timed out", ignoreCase = true) == true
                     Logger.warn(TAG, "resolveStreamUrl failed for client ${config.clientName}: ${e.message}")
+                    if (isTimeout && isTor) {
+                        Logger.warn(TAG, "Circuit $currentStreamId timed out — immediately escaping to fresh circuit")
+                        streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
+                        break
+                    }
                 }
+            }
+
+            // --- NOSLOP_DEAD_SLIDES_V1 ---
+            // Clients said OK but offered nothing playable (adaptive formats only, say). Repeating that on
+            // the same circuit used up the whole 60 s budget on one video. Ask from one other circuit,
+            // and if the answer is the same it is the video, not the exit.
+            if (isTor && answeredWithoutStream > 0) {
+                passesWithoutStream++
+                if (passesWithoutStream >= MAX_PASSES_WITHOUT_STREAM) {
+                    Logger.warn(TAG, "No playable stream for ${Logger.redact(videoId)} from two circuits. Treating it as unplayable.")
+                    rememberUnplayable(videoId)
+                    return@withContext null
+                }
+                streamNonce = videoStreamNonces.compute(videoId) { _, n -> (n ?: 0) + 1 }
+            }
+            if (isTor && errorCircuits >= MAX_ERROR_CIRCUITS) {
+                Logger.warn(TAG, "${Logger.redact(videoId)} answered ERROR from $errorCircuits circuits and no client could play it. Treating it as unplayable.")
+                rememberUnplayable(videoId)
+                return@withContext null
             }
         }
         
-        // Decentralized Invidious / Piped failover
-        val fallbackStream = InvidiousApiClient.resolveStreamUrl(videoId, quality)
-        if (fallbackStream != null) {
-            return@withContext fallbackStream
-        }
-
-        // --- NOSLOP_GEO_LOCK_V1 ---
-        // Nothing better exists. A geo-locked URL will probably 403, but
-        // "probably" beats a guaranteed Unavailable, and the failure is now
-        // visible to the user with a Retry button rather than hidden behind
-        // the poster.
-        geoLockedFallback?.let {
-            Logger.warn(TAG, "Falling back to the geo-locked stream for $videoId — it may 403")
-            return@withContext it
+        // Do NOT call Invidious over Tor: public instances are dead/blocked in 2026 and waste 50s stalling Tor
+        if (!isTor) {
+            val fallbackStream = InvidiousApiClient.resolveStreamUrl(videoId, quality)
+            if (fallbackStream != null) {
+                return@withContext fallbackStream
+            }
         }
 
         return@withContext null

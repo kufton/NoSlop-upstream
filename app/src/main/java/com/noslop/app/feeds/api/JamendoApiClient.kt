@@ -15,80 +15,102 @@ object JamendoApiClient {
     private const val TAG = "JAMENDO_API"
     private const val BASE_URL = "https://api.jamendo.com/v3.0"
     
-    // Default test client ID for Jamendo API
-    private const val CLIENT_ID = "709fa152"
-    private val PROXY_URL = com.noslop.app.BuildConfig.PROXY_URL
-    private val PROXY_SECRET = com.noslop.app.BuildConfig.PROXY_SECRET
-    private val gson = Gson()
+    @Volatile
+    var userClientId: String? = null
+
+    val CLIENT_ID: String?
+        get() = userClientId?.takeIf { it.isNotBlank() }
+
+    private val gson = com.noslop.app.util.Json.gson
     private val client get() = com.noslop.app.net.HttpClientProvider.activeClearnetClient
-    private fun applyProxyAuthHeaders(builder: Request.Builder, payloadStr: String) {
-        val timestamp = (System.currentTimeMillis() / 1000).toString()
-        val signatureInput = "$timestamp:$payloadStr"
-        val hmacSig = try {
-            val sha256HMAC = javax.crypto.Mac.getInstance("HmacSHA256")
-            val secretKey = javax.crypto.spec.SecretKeySpec(PROXY_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256")
-            sha256HMAC.init(secretKey)
-            val hash = sha256HMAC.doFinal(signatureInput.toByteArray(Charsets.UTF_8))
-            hash.joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) { "" }
 
-        // NOSLOP_PROXY_SECRET_V1 — sending the HMAC key in cleartext beside the
-        // signature made the signature pointless. Kept behind a flag only so the
-        // client and the Worker can be rolled forward independently; set
-        // NOSLOP_PROXY_LEGACY_SECRET=false once the Worker verifies the HMAC.
-        if (com.noslop.app.BuildConfig.PROXY_SEND_LEGACY_SECRET) {
-            builder.header("X-Proxy-Secret", PROXY_SECRET)
+    suspend fun searchTracks(
+        tags: String,
+        sourceId: String = "api-jamendo-music",
+        apiKeyRepo: com.noslop.app.data.ApiKeyRepository? = null
+    ): List<FeedItem> = searchTracksPage(tags, 1, newestFirst = false, sourceId = sourceId, apiKeyRepo = apiKeyRepo).items
+
+    /** E5s2: the tracks one page asks for. */
+    private const val PAGE_SIZE = 20
+
+    /**
+     * E5s2: one page of [searchTracks] (pages numbered from 1; Jamendo pages by result offset).
+     * [newestFirst] sorts a search by release date, newest first.
+     */
+    suspend fun searchTracksPage(
+        tags: String,
+        page: Int,
+        newestFirst: Boolean,
+        sourceId: String = "api-jamendo-music",
+        apiKeyRepo: com.noslop.app.data.ApiKeyRepository? = null
+    ): SourcePage {
+        // C20: Disallow bundled third-party keys; strictly require user-configured client ID
+        val effectiveClientId = apiKeyRepo?.getKey("jamendo")?.takeIf { it.isNotBlank() }
+            ?: userClientId?.takeIf { it.isNotBlank() }
+
+        if (effectiveClientId.isNullOrBlank()) {
+            Logger.debug(TAG, "Jamendo client ID not configured by user; skipping tracks fetch")
+            return SourcePage.NONE
         }
-        builder.header("X-Proxy-Timestamp", timestamp)
-        builder.header("X-Proxy-Signature", hmacSig)
-    }
 
-    suspend fun searchTracks(tags: String, sourceId: String = "api-jamendo-music"): List<FeedItem> {
         return try {
-            val encodedQuery = java.net.URLEncoder.encode(tags.lowercase(), "UTF-8")
+            val cleanQuery = tags.trim().lowercase()
+            val queryParam = if (cleanQuery.isBlank() || cleanQuery == "music") {
+                "tags=pop+rock+electronic&boost=popularity_month"
+            } else {
+                "search=" + java.net.URLEncoder.encode(cleanQuery, "UTF-8")
+            }
+            val url = "$BASE_URL/tracks/?client_id=$effectiveClientId&format=json&limit=$PAGE_SIZE&$queryParam&include=musicinfo" +
+                (if (page > 1) "&offset=${(page - 1) * PAGE_SIZE}" else "") +
+                (if (newestFirst && queryParam.startsWith("search=")) "&order=releasedate_desc" else "")
             
-            // Use namesearch for free-text queries (matches track name and artist name).
-            // tags= only accepts known Jamendo genre/mood tokens and fails on arbitrary text.
-            val url = "$BASE_URL/tracks/?client_id=$CLIENT_ID&format=json&limit=20&namesearch=$encodedQuery&include=musicinfo"
-            
-            val proxiedUrl = url.replace("https://api.jamendo.com", "$PROXY_URL/jamendo")
-            val reqBuilder = Request.Builder().url(proxiedUrl)
-            applyProxyAuthHeaders(reqBuilder, proxiedUrl)
-            val request = reqBuilder.build()
-
             var response: okhttp3.Response? = null
-            try {
-                response = client.newCall(request).execute()
-            } catch (e: Exception) {
-                Logger.warn(TAG, "Jamendo proxy request threw exception: ${e.message}")
+
+            if (ProxyAuth.isConfigured) {
+                val proxiedUrl = url.replace("https://api.jamendo.com", "${ProxyAuth.PROXY_URL}/jamendo")
+                val reqBuilder = Request.Builder().url(proxiedUrl).header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value)
+                ProxyAuth.applyProxyAuthHeaders(reqBuilder, proxiedUrl)
+                try {
+                    response = client.newCall(reqBuilder.build()).execute()
+                    if (!response.isSuccessful) {
+                        response.close()
+                        response = null
+                    }
+                } catch (e: Exception) {
+                    Logger.warn(TAG, "Jamendo proxy request threw exception: ${e.message}")
+                    response?.close()
+                    response = null
+                }
             }
 
-            if (response == null || !response.isSuccessful) {
-                val directReq = Request.Builder().url(url).build()
+            if (response == null) {
+                val directReq = Request.Builder().url(url).header("User-Agent", com.noslop.app.net.NoSlopUserAgent.value).build()
                 try {
                     response = client.newCall(directReq).execute()
                 } catch (e: Exception) {
                     Logger.warn(TAG, "Jamendo direct request failed: ${e.message}")
-                    return emptyList()
+                    return SourcePage.failed()
                 }
             }
 
             if (response == null || !response.isSuccessful) {
                 Logger.warn(TAG, "Jamendo returned ${response?.code}")
-                return emptyList()
+                return SourcePage.failed()
             }
 
-            val body = response.body?.string() ?: return emptyList()
+            val body = response.body?.string() ?: return SourcePage.failed()
             val root = gson.fromJson(body, JsonObject::class.java)
             
             val headers = root.getAsJsonObject("headers")
             val status = headers?.get("status")?.asString
             if (status != "success") {
-                Logger.warn(TAG, "Jamendo API returned status: $status for query: $tags")
-                return emptyList()
+                val code = headers?.get("code")?.asInt ?: -1
+                val errorMsg = headers?.get("error_message")?.asString ?: ""
+                Logger.warn(TAG, "Jamendo API returned status: $status (code=$code, msg=$errorMsg) for query: ${Logger.redact(tags)}")
+                return SourcePage.END
             }
             
-            val resultsArray = root.getAsJsonArray("results") ?: return emptyList()
+            val resultsArray = root.getAsJsonArray("results") ?: return SourcePage.END
             val items = mutableListOf<FeedItem>()
 
             for (element in resultsArray) {
@@ -117,7 +139,7 @@ object JamendoApiClient {
                             title = title,
                             url = shareUrl,
                             author = artist,
-                            excerpt = "Genres: $genres",
+                            excerpt = "Genres: $genres · via Jamendo",
                             thumbnailUrl = image,
                             publishedAt = publishedAt,
                             mediaUrl = streamUrl,
@@ -130,11 +152,12 @@ object JamendoApiClient {
                 }
             }
 
-            Logger.info(TAG, "Jamendo: fetched ${items.size} tracks for tags: $tags")
-            items
+            Logger.info(TAG, "Jamendo: fetched ${items.size} tracks for tags: ${Logger.redact(tags)}" + pageSuffix(page))
+            // A full page may have a successor; a short one is the last.
+            SourcePage(items, hasMore = resultsArray.size() >= PAGE_SIZE)
         } catch (e: Exception) {
             Logger.error(TAG, "Jamendo request failed", e.message)
-            emptyList()
+            SourcePage.failed()
         }
     }
 }

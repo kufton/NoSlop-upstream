@@ -20,6 +20,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,8 +63,13 @@ import androidx.compose.animation.core.animateFloat
 private fun sanitizeImageUrl(url: String?): String? {
     if (url.isNullOrBlank()) return null
     var cleanUrl = url.trim()
-    // Decode HTML entities (e.g. &amp; -> &) which are common in RSS image URLs
-    cleanUrl = android.text.Html.fromHtml(cleanUrl, android.text.Html.FROM_HTML_MODE_COMPACT).toString()
+    // Decode HTML entities (e.g. &amp; -> &) which are common in RSS image URLs.
+    // Html.fromHtml appends trailing newlines (\n\n) which will corrupt the URL for OkHttp unless trimmed!
+    cleanUrl = try {
+        android.text.Html.fromHtml(cleanUrl, android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim()
+    } catch (_: Exception) {
+        cleanUrl.replace("&amp;", "&")
+    }
     
     if (cleanUrl.startsWith("http://")) {
         cleanUrl = "https://" + cleanUrl.substring(7)
@@ -71,7 +80,7 @@ private fun sanitizeImageUrl(url: String?): String? {
     if (cleanUrl.contains(" ")) {
         cleanUrl = cleanUrl.replace(" ", "%20")
     }
-    return cleanUrl
+    return cleanUrl.trim()
 }
 
 @Composable
@@ -95,7 +104,7 @@ fun BlurredImageBackground(url: String, modifier: Modifier = Modifier, thumbnail
         }
     }
 
-    Box(modifier = modifier.fillMaxSize().background(Color.Black).clickable { showZoom = true }) {
+    Box(modifier = modifier.fillMaxSize().clipToBounds().background(Color.Black).clickable { showZoom = true }) {
         val safeUrl = sanitizeImageUrl(url)
         val safeFallback = sanitizeImageUrl(fallbackUrl)
         val activeUrl = if (isError && safeFallback != null) safeFallback else safeUrl
@@ -104,16 +113,26 @@ fun BlurredImageBackground(url: String, modifier: Modifier = Modifier, thumbnail
         // If url is a File object, pass it directly. If proxy, pass null to force the placeholder.
         val actualModel = if (isProxy) null else if (activeUrl != null && activeUrl.startsWith("file://")) java.io.File(activeUrl.removePrefix("file://")) else activeUrl
         
+        val targetUserAgent = when {
+            activeUrl?.contains("wikimedia.org") == true || activeUrl?.contains("wikipedia.org") == true ->
+                com.noslop.app.net.NoSlopUserAgent.value
+            activeUrl?.contains("artic.edu") == true ->
+                com.noslop.app.net.NoSlopUserAgent.value
+            else ->
+                "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        }
+
         val request = coil.request.ImageRequest.Builder(context)
             .data(actualModel)
+            .setHeader("User-Agent", targetUserAgent)
+            .apply {
+                if (activeUrl?.contains("artic.edu") == true) {
+                    setHeader("AIC-User-Agent", "NoSlop-Android (${com.noslop.app.net.NoSlopUserAgent.CONTACT})")
+                }
+            }
             .crossfade(true)
             .memoryCachePolicy(if (actualModel is java.io.File) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
             .apply {
-                // --- NOSLOP_IMAGE_SOURCES_V1 ---
-                // "high" (the DEFAULT) previously fell through with no size at
-                // all, so a 6000px original was decoded full-res and then run
-                // through .blur(20.dp). Slow enough to look like a hang, and an
-                // OOM risk on modest devices. Every tier now has a ceiling.
                 when (mediaSettings.imageQuality) {
                     "low" -> size(640)
                     "medium" -> size(960)
@@ -138,11 +157,12 @@ fun BlurredImageBackground(url: String, modifier: Modifier = Modifier, thumbnail
                     loadFailed = false
                 },
                 onCancel = { isLoading = false },
-                onError = { _, _ ->
+                onError = { _, result ->
                     isLoading = false
-                    // First failure with a fallback available: swap and retry.
+                    com.noslop.app.debug.Logger.warn("MEDIA_IMG", "Failed to load image $activeUrl: ${result.throwable.message}")
+                    // First failure with a distinct fallback available: swap and retry.
                     // Otherwise we've genuinely run out of options.
-                    if (!isError && safeFallback != null) {
+                    if (!isError && safeFallback != null && safeFallback != safeUrl) {
                         isError = true
                     } else {
                         loadFailed = true
@@ -293,9 +313,22 @@ fun ZoomableImageDialog(url: String, onDismiss: () -> Unit) {
             var zoomLoading by remember(actualModel) { mutableStateOf(true) }
             var zoomFailed by remember(actualModel) { mutableStateOf(false) }
 
+            val zoomUserAgent = when {
+                url.contains("wikimedia.org") || url.contains("wikipedia.org") ->
+                    com.noslop.app.net.NoSlopUserAgent.value
+                url.contains("artic.edu") ->
+                    com.noslop.app.net.NoSlopUserAgent.value
+                else ->
+                    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+            }
+
             val request = coil.request.ImageRequest.Builder(LocalContext.current)
                 .data(actualModel)
+                .setHeader("User-Agent", zoomUserAgent)
                 .apply {
+                    if (url.contains("artic.edu")) {
+                        setHeader("AIC-User-Agent", "NoSlop-Android (${com.noslop.app.net.NoSlopUserAgent.CONTACT})")
+                    }
                     when (mediaSettings.imageQuality) {
                         "low" -> size(1280)
                         "medium" -> size(1920)
@@ -362,6 +395,12 @@ fun ZoomableImageDialog(url: String, onDismiss: () -> Unit) {
 }
 
 /**
+ * NOSLOP_ARTICLE_CLEARANCE_V1 — room on the right of an article slide for the like, share and comment
+ * buttons (48 dp wide, 12 dp from the edge), so the title and text don't run behind them.
+ */
+internal val ARTICLE_ACTIONS_CLEARANCE = 76.dp
+
+/**
  * Article reader with horizontal pagination.
  * Each segment fits within the viewport, and sideways swiping navigates between pages.
  * This ensures no gesture conflict with the parent VerticalPager's vertical swiping.
@@ -377,7 +416,17 @@ fun SegmentedArticleReader(
     modifier: Modifier = Modifier,
     publishedAt: Long = 0L
 ) {
-    val rawContent = content.ifBlank { "" }
+    // --- NOSLOP_ARTICLE_DESCRIPTION_V1 --- a post with no text of its own (a Reddit link post: Reddit's
+    // feed carries only the title) shows the linked page's own description instead of an empty page.
+    var resolvedDescription by remember(articleUrl) {
+        mutableStateOf(com.noslop.app.feeds.api.ArticleMetadataResolver.getCachedDescription(articleUrl))
+    }
+    LaunchedEffect(articleUrl, content.isBlank()) {
+        if (content.isBlank() && resolvedDescription == null && com.noslop.app.feeds.api.isDescribableArticleUrl(articleUrl)) {
+            resolvedDescription = com.noslop.app.feeds.api.ArticleMetadataResolver.resolveDescription(articleUrl)
+        }
+    }
+    val rawContent = content.ifBlank { resolvedDescription ?: "" }
     val context = LocalContext.current
     val mediaSettings by com.noslop.app.NoSlopApp.repository.mediaSettingsFlow.collectAsState()
     
@@ -473,7 +522,7 @@ fun SegmentedArticleReader(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                Icons.Default.Article,
+                                Icons.AutoMirrored.Filled.Article,
                                 contentDescription = null,
                                 tint = AccentGreen.copy(alpha = 0.08f),
                                 modifier = Modifier.size(160.dp)
@@ -498,7 +547,7 @@ fun SegmentedArticleReader(
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(horizontal = 28.dp, vertical = 56.dp)
+                            .padding(start = 28.dp, end = ARTICLE_ACTIONS_CLEARANCE, top = 56.dp, bottom = 56.dp)
                     ) {
                         Surface(
                             color = AccentGreen,
@@ -549,7 +598,7 @@ fun SegmentedArticleReader(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 24.dp, vertical = 20.dp),
+                        .padding(start = 24.dp, end = ARTICLE_ACTIONS_CLEARANCE, top = 20.dp, bottom = 20.dp),
                     contentAlignment = if (showLeadImageOnPage1) Alignment.TopCenter else Alignment.Center
                 ) {
                     Column(
@@ -619,7 +668,7 @@ fun SegmentedArticleReader(
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.align(Alignment.CenterHorizontally)
                             ) {
-                                Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.Black)
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.Black)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Read Full Article".tr, color = Color.Black, fontWeight = FontWeight.Bold)
                             }
@@ -660,6 +709,28 @@ fun SegmentedArticleReader(
 
 @Composable
 fun ArticleWebViewDialog(url: String, title: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val isTorActive = com.noslop.app.net.HttpClientProvider.useTorForClearnet
+    var enableJs by remember { mutableStateOf(false) }
+    var showExternalConfirm by remember { mutableStateOf(false) }
+
+    val host = remember(url) {
+        try { android.net.Uri.parse(url).host ?: "external website" } catch (_: Exception) { "external website" }
+    }
+
+    // D11 (E1): the installed Tor Browser package (stable first, then alpha), or null. Visible on
+    // API 30+ only through the <queries> entries in AndroidManifest.xml. The button opens the package
+    // found here; with only the alpha installed it used to target the stable package and do nothing.
+    val torBrowserPackage = remember(context) {
+        val pm = context.packageManager
+        listOf("org.torproject.torbrowser", "org.torproject.torbrowser_alpha").firstOrNull { pkg ->
+            try {
+                pm.getPackageInfo(pkg, 0) != null
+            } catch (_: Exception) { false }
+        }
+    }
+    val isTorBrowserInstalled = torBrowserPackage != null
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -689,29 +760,169 @@ fun ArticleWebViewDialog(url: String, title: String, onDismiss: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
                     )
-                    val context = LocalContext.current
+
+                    if (!isTorActive) {
+                        // Toggle JavaScript when Tor is off
+                        IconButton(onClick = { enableJs = !enableJs }) {
+                            Icon(
+                                Icons.Default.Code,
+                                contentDescription = "Toggle JavaScript",
+                                tint = if (enableJs) AccentGreen else TextMuted
+                            )
+                        }
+                    }
+
                     IconButton(onClick = {
-                        try {
-                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                            context.startActivity(intent)
-                        } catch (_: Exception) {}
+                        if (isTorActive) {
+                            showExternalConfirm = true
+                        } else {
+                            try {
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                context.startActivity(intent)
+                            } catch (e: Exception) {
+                                com.noslop.app.debug.Logger.warn("ARTICLE_VIEW", "No app could open the link: ${e.message}")
+                            }
+                        }
                     }) {
                         Icon(Icons.Default.Public, contentDescription = "Open in Browser".tr, tint = AccentGreen)
                     }
                 }
 
-                // WebView
-                AndroidView(
-                    factory = { context ->
-                        android.webkit.WebView(context).apply {
-                            settings.javaScriptEnabled = true
-                            webViewClient = android.webkit.WebViewClient()
-                            loadUrl(url)
+                if (isTorActive) {
+                    // C04: Block WebView under Tor to prevent IP leak
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = AccentGreen,
+                                modifier = Modifier.size(56.dp)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "Tor Leak Protection Active".tr,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = TextLight,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Android's embedded web engine cannot route traffic through Tor. Opening this webpage in an embedded view would leak your real IP address to {host}.".tr.replace("{host}", host),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextMuted,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(24.dp))
+
+                            if (isTorBrowserInstalled) {
+                                Button(
+                                    onClick = {
+                                        // Never fall back to an unrestricted intent here: that would open the
+                                        // default browser, outside Tor.
+                                        val pkg = torBrowserPackage
+                                        if (pkg != null) {
+                                            try {
+                                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                                                    setPackage(pkg)
+                                                }
+                                                context.startActivity(intent)
+                                                onDismiss()
+                                            } catch (e: Exception) {
+                                                com.noslop.app.debug.Logger.warn("ARTICLE_VIEW", "Could not open Tor Browser ($pkg): ${e.message}")
+                                            }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PrimaryBlack)
+                                ) {
+                                    Icon(Icons.Default.Security, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Open in Tor Browser".tr, fontWeight = FontWeight.Bold)
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                            }
+
+                            OutlinedButton(
+                                onClick = { showExternalConfirm = true },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLight),
+                                border = BorderStroke(1.dp, BorderSubtle)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Open Externally (Leaves Tor)".tr)
+                            }
                         }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                    }
+                } else {
+                    // C04: Hardened WebView when Tor is off: JS off by default, no geolocation, no file access
+                    AndroidView(
+                        factory = { ctx ->
+                            android.webkit.WebView(ctx).apply {
+                                settings.javaScriptEnabled = enableJs
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.setGeolocationEnabled(false)
+                                settings.databaseEnabled = false
+                                try {
+                                    android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                                } catch (e: Exception) {
+                                    com.noslop.app.debug.Logger.warn("ARTICLE_VIEW", "Could not block third-party cookies in the article view: ${e.message}")
+                                }
+                                webViewClient = android.webkit.WebViewClient()
+                                loadUrl(url)
+                            }
+                        },
+                        update = { webView ->
+                            webView.settings.javaScriptEnabled = enableJs
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
+        }
+
+        if (showExternalConfirm) {
+            AlertDialog(
+                onDismissRequest = { showExternalConfirm = false },
+                containerColor = SurfaceDark,
+                title = { Text("Open Outside NoSlop?".tr, color = TextLight, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "Opening this link in an external browser will route traffic outside NoSlop's Tor connection, exposing your IP address to {host}.".tr.replace("{host}", host),
+                        color = TextMuted
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showExternalConfirm = false
+                            try {
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                context.startActivity(intent)
+                                onDismiss()
+                            } catch (e: Exception) {
+                                com.noslop.app.debug.Logger.warn("ARTICLE_VIEW", "No app could open the link: ${e.message}")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DestructiveRed, contentColor = Color.White)
+                    ) {
+                        Text("Open Anyway".tr, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExternalConfirm = false }) {
+                        Text("Cancel".tr, color = TextLight)
+                    }
+                }
+            )
         }
     }
 }
@@ -758,6 +969,7 @@ fun OverlayInteractions(
     onReaction: (String) -> Unit = {},
     onShare: (() -> Unit)? = null,
     onComment: (() -> Unit)? = null,
+    onEdit: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     reactionSummary: Map<String, Int> = emptyMap(),
     isSaved: Boolean = false,
@@ -873,9 +1085,18 @@ fun OverlayInteractions(
 
                 if (showComment && onComment != null) {
                     InteractionButton(
-                        icon = Icons.Default.Chat,
+                        icon = Icons.AutoMirrored.Filled.Chat,
                         label = if (commentCount > 0) commentCount.toString() else "Chat".tr,
                         onClick = onComment
+                    )
+                }
+
+                if (onEdit != null) {
+                    InteractionButton(
+                        icon = Icons.Default.Edit,
+                        label = "Edit".tr,
+                        onClick = onEdit,
+                        tint = AccentGreen
                     )
                 }
 
