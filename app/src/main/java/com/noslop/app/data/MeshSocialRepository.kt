@@ -3,6 +3,7 @@ package com.noslop.app.data
 
 import com.noslop.app.crypto.CryptoService
 import com.noslop.app.debug.Logger
+import com.noslop.app.mesh.DiscoveryPolicy
 import com.noslop.app.mesh.MeshTransport
 import com.noslop.app.util.Constants
 import kotlinx.coroutines.CoroutineScope
@@ -109,8 +110,7 @@ class MeshSocialRepository(
          * merely saw announce itself. A pending request (either way) or a followed creator stays; the
          * clean-up used to delete those too, and the pending request with them.
          */
-        internal fun isDisposableDiscoverableRow(peer: Peer): Boolean =
-            !peer.isTrusted && peer.relationship == PeerRelationship.NONE && !peer.isFollowing
+        internal fun isDisposableDiscoverableRow(peer: Peer): Boolean = DiscoveryPolicy.isDisposableDiscoveryRow(peer)
 
         /**
          * D10c: in creator mode the identity a post is signed by follows its privacy, as when it is
@@ -749,9 +749,8 @@ class MeshSocialRepository(
                         }
                     }
 
-                    val timeout = System.currentTimeMillis() - 3 * 60 * 1000
-                    val discoverableTimeout = System.currentTimeMillis() - 15 * 60 * 1000
-                    val archiveTimeout = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000L
+                    val now = System.currentTimeMillis()
+                    val timeout = now - 3 * 60 * 1000
                     // Rubbish dumping cycle every 30 minutes
                     if (System.currentTimeMillis() % (30 * 60 * 1000L) < 65_000L) {
                         purgeOrphanedPeerContent()
@@ -763,17 +762,26 @@ class MeshSocialRepository(
                             peerDao.markOffline(peer.publicKeyB64)
                             Logger.info(TAG, "Marked peer offline due to timeout: ${peer.handle}")
                         }
-                        if (peer.isDiscoverable && peer.lastSeenAt < discoverableTimeout) {
-                            if (isDisposableDiscoverableRow(peer)) {
-                                peerDao.deletePeer(peer)
-                                Logger.info(TAG, "Removed inactive discoverable peer: ${peer.handle}")
-                            } else if (peer.isTrusted) {
-                                peerDao.setDiscoverableFlag(peer.publicKeyB64, false)
+                        // NOSLOP_DISCOVERY_PRESENCE_V1: a discovery entry expires by when its last
+                        // announcement arrived, not by lastSeenAt (direct contact). See DiscoveryPolicy.
+                        if (peer.isDiscoverable) {
+                            val lastAnnounced = db.appSettingDao().getSetting(DiscoveryPolicy.seenKey(peer.publicKeyB64))?.toLongOrNull()
+                            when (DiscoveryPolicy.retentionAction(peer, lastAnnounced, now)) {
+                                DiscoveryPolicy.RetentionAction.DELETE_ROW -> {
+                                    peerDao.deletePeer(peer)
+                                    forgetDiscoveryCache(peer.publicKeyB64)
+                                    Logger.info(TAG, "Removed inactive discoverable peer: ${peer.handle}")
+                                    continue
+                                }
+                                DiscoveryPolicy.RetentionAction.CLEAR_DISCOVERABLE_FLAG ->
+                                    peerDao.setDiscoverableFlag(peer.publicKeyB64, false)
+                                // D10b fix 2: a pending request (either way) or a followed creator stays.
+                                DiscoveryPolicy.RetentionAction.KEEP -> Unit
                             }
-                            // D10b fix 2: a pending request (either way) or a followed creator stays.
                         }
-                        if (peer.lastSeenAt < archiveTimeout) {
+                        if (DiscoveryPolicy.isArchivable(peer, now)) {
                             deletePeer(peer.publicKeyB64) // Wipes the peer AND their messages
+                            forgetDiscoveryCache(peer.publicKeyB64)
                             Logger.info(TAG, "Archived peer due to 30-day inactivity: ${peer.handle}")
                         }
                     }
@@ -1577,21 +1585,27 @@ class MeshSocialRepository(
         )
     }
 
+    /** NOSLOP_DISCOVERY_PRESENCE_V1: drops the cached announcement and its receipt time for [publicKeyB64]. */
+    private suspend fun forgetDiscoveryCache(publicKeyB64: String) {
+        db.appSettingDao().removeSetting(DiscoveryPolicy.packetKey(publicKeyB64))
+        db.appSettingDao().removeSetting(DiscoveryPolicy.seenKey(publicKeyB64))
+    }
+
     suspend fun shareDiscoverableNodesWith(targetPeer: Peer) = withContext(Dispatchers.IO) {
         if (targetPeer.onionAddress.isBlank()) return@withContext
         val discoverableNodes = peerDao.getDiscoverablePeersList().filter { 
             it.isCreator && it.onionAddress.isNotBlank() && it.publicKeyB64 != targetPeer.publicKeyB64
         }
+        val now = System.currentTimeMillis()
         for (node in discoverableNodes) {
-            val packetJson = db.appSettingDao().getSetting("disc_packet_${node.publicKeyB64}")
+            val packetJson = db.appSettingDao().getSetting(DiscoveryPolicy.packetKey(node.publicKeyB64))
             if (!packetJson.isNullOrBlank()) {
                 try {
                     val originalPacket = com.noslop.app.util.Json.gson.fromJson(packetJson, com.noslop.app.mesh.NetworkPacket::class.java)
-                    val relayed = originalPacket.copy(
-                        id = UUID.randomUUID().toString(),
-                        hops = 2,
-                        targetUserId = targetPeer.publicKeyB64
-                    )
+                    // NOSLOP_DISCOVERY_PRESENCE_V1: the copy used to get a new id and a target, which the
+                    // author's envelope signature covers, so every receiver dropped it. Only hops changes now.
+                    val announcedAt = originalPacket.getAnnounceDiscoverablePayload()?.timestamp ?: continue
+                    val relayed = DiscoveryPolicy.shareableCopy(originalPacket, announcedAt, now) ?: continue
                     dispatchPacket(targetPeer.onionAddress, relayed)
                 } catch (e: Exception) {
                     Logger.warn(TAG, "Failed to share cached discoverable packet: ${e.message}")

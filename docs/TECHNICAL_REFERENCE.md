@@ -3103,6 +3103,41 @@ auto-accepts followers as the phone does; it serves **only** the creator's own p
 * **Not covered:** discoverable without creator mode is not handed over; non-creator community mirroring
   and the discovery cache (Enhancement Plan) are not started; no Hub page status line yet (logs: `HUB_SYNC`).
 
+### 16.60 Discovery announcements are not presence (`NOSLOP_DISCOVERY_PRESENCE_V1`)
+
+Built 2026-11-24, discovery plan (`docs/NoSlop-Discovery-Mirroring-Home-HUB-Enhancement-Plan.md`) Phase 1,
+first slice. No wire or schema change. Rules in `mesh/DiscoveryPolicy.kt`, tests in `DiscoveryPresenceTest`.
+
+* **Before:** every accepted `ANNOUNCE_DISCOVERABLE` set `isOnline = true` and `lastSeenAt = now`, reset the
+  onion's send cooldown and, for a contact coming "back online", resent group invites and refreshed the
+  deletion budget. Announcements are relayed with the author's own sender id and envelope, so a relay of an
+  offline creator's announcement made them look online and kept their row from expiring.
+* **Now:** `handleAnnounceDiscoverable` updates only the creator card (handle, onion, creator flag, fund
+  link, avatar, bio). A new row is stored offline. The receipt time goes to the app setting
+  `disc_seen_<key>` beside the cached packet `disc_packet_<key>`. Presence comes from `ANNOUNCE_PEER`, which
+  now also refreshes the deletion budget when a contact comes back.
+* **Retention:** the presence loop expires a discovery entry 15 minutes after its last announcement
+  (`disc_seen_`), not after the last direct contact; rows from before V1 fall back to `lastSeenAt` once.
+  Only rows with no relationship are deleted (`DiscoveryPolicy.isDisposableDiscoveryRow`, same rule as
+  D10b); a contact loses the discoverable flag; pending and followed rows stay. Deleting a row also drops
+  its two settings.
+* **Archive:** the 30-day inactivity archive no longer deletes a followed creator (`isFollowing`):
+  following is a local subscription and survives the creator being away.
+* **Sharing cached announcements** (`shareDiscoverableNodesWith`): the copy used to get a new packet id and
+  a `target_user_id`. The author's envelope signature covers both (§4.1, C09), so every receiver dropped it
+  with `envelope INVALID` and cached-discovery sharing had not worked since E2. Only `hops` changes now, and
+  an announcement older than 30 minutes (which the receiver would ignore) is not sent.
+
+### 16.61 Only signed profile fields from a discovery announcement (`NOSLOP_DISCOVERY_SIGNED_FIELDS_V1`)
+
+Built 2026-11-24 with §16.60. `handleAnnounceDiscoverable` accepts four signed-string forms. s1 covers the
+fund link, avatar and bio; s2 leaves out the bio; s3 and s4 cover none of them. The receiver used to store
+whatever the payload carried once any form verified, so a relay holding an s3/s4-signed announcement could
+add its own fund (payment) link, avatar or bio. Now the form that verified decides
+(`DiscoveryPolicy.SignedFields`): an uncovered field is not stored on a new row, and an existing row keeps
+its previous value. Current senders sign s1 (`announceCreatorPresence`, `broadcastDiscoverable`), so their
+announcements are unaffected. Tests: `DiscoveryPresenceTest` E.
+
 ## 17. Audit and Hardening Pass (2026-09-02)
 
 Indexed from [PROJECT_STATUS.md](PROJECT_STATUS.md). This section is the
