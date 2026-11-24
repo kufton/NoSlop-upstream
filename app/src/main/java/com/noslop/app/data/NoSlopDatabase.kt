@@ -7,7 +7,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-// Schema version 20 (explicit migrations MIGRATION_1_2 through MIGRATION_19_20)
+// Schema version 21 (explicit migrations MIGRATION_1_2 through MIGRATION_20_21)
 @Database(
     entities = [
         FeedSource::class,
@@ -32,9 +32,11 @@ import androidx.room.RoomDatabase
         Subscription::class,
         Follower::class,
         CreatorPrefs::class,
-        DiscoveryCacheEntry::class
+        DiscoveryCacheEntry::class,
+        // NOSLOP_CREATOR_CARD_V1 (v21)
+        StoredCreatorCard::class
     ],
-    version = 20,
+    version = 21,
     exportSchema = true
 )
 abstract class NoSlopDatabase : RoomDatabase() {
@@ -281,6 +283,9 @@ abstract class NoSlopDatabase : RoomDatabase() {
         /** v0.8.x: subscriptions, followers, creator prefs and the discovery cache (NOSLOP_DISCOVERY_STATE_V1). */
         val MIGRATION_19_20: androidx.room.migration.Migration = Migration19To20
 
+        /** Signed creator cards; legacy payment links backed up and cleared (NOSLOP_CREATOR_CARD_V1, ADR-013). */
+        val MIGRATION_20_21: androidx.room.migration.Migration = Migration20To21
+
         /** D02 back-fill, shared by MIGRATION_18_19. Idempotent (INSERT OR IGNORE). */
         internal fun backfillMediaOwners(database: androidx.sqlite.db.SupportSQLiteDatabase) {
             val now = System.currentTimeMillis()
@@ -336,7 +341,7 @@ abstract class NoSlopDatabase : RoomDatabase() {
                 // NOSLOP_DB_ENCRYPTION_V1: on Room's first query this decides what mesh.db is, converts a
                 // plaintext database once, and opens it encrypted (TECHNICAL_REFERENCE §16.51).
                 .openHelperFactory(DbEncryption.openHelperFactory(context.applicationContext))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
                 .build()
                 .also { INSTANCE = it }
             }

@@ -132,7 +132,7 @@ class Migration19To20Test {
         }
 
         room = Room.databaseBuilder(context, NoSlopDatabase::class.java, dbName)
-            .addMigrations(NoSlopDatabase.MIGRATION_19_20)
+            .addMigrations(NoSlopDatabase.MIGRATION_19_20, NoSlopDatabase.MIGRATION_20_21)
             .allowMainThreadQueries()
             .build()
         val db = room!!
@@ -167,7 +167,7 @@ class Migration19To20Test {
     fun emptyVersion19Database_migrates() = runBlocking<Unit> {
         createVersion19().close()
         room = Room.databaseBuilder(context, NoSlopDatabase::class.java, dbName)
-            .addMigrations(NoSlopDatabase.MIGRATION_19_20)
+            .addMigrations(NoSlopDatabase.MIGRATION_19_20, NoSlopDatabase.MIGRATION_20_21)
             .allowMainThreadQueries()
             .build()
         assertTrue(room!!.discoveryDao().subscribedKeys().isEmpty())

@@ -68,6 +68,21 @@ data class DiscoveryCacheEntry(
     val receivedAt: Long,
 )
 
+/**
+ * NOSLOP_CREATOR_CARD_V1 (schema v21, ADR-013): the highest verified card per creator. Kept after it
+ * expires so its [revision] still blocks a replay of an older card.
+ */
+@Entity(tableName = "creator_cards")
+data class StoredCreatorCard(
+    @androidx.room.PrimaryKey val creatorPub: String,
+    val revision: Long,
+    val signature: String,
+    val cardJson: String,
+    val issuedAt: Long,
+    val expiresAt: Long,
+    val receivedAt: Long,
+)
+
 @Dao
 interface DiscoveryDao {
     // --- subscriptions
@@ -118,6 +133,16 @@ interface DiscoveryDao {
 
     @Query("DELETE FROM discovery_cache WHERE creatorPub = :creatorPub")
     suspend fun deleteCache(creatorPub: String)
+
+    // --- creator cards (v21)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCard(card: StoredCreatorCard)
+
+    @Query("SELECT * FROM creator_cards WHERE creatorPub = :creatorPub LIMIT 1")
+    suspend fun getCard(creatorPub: String): StoredCreatorCard?
+
+    @Query("SELECT * FROM creator_cards WHERE creatorPub = :creatorPub LIMIT 1")
+    fun observeCard(creatorPub: String): Flow<StoredCreatorCard?>
 
     /** NOSLOP_ARCHIVE_KEEPS_CONTACTS_V1: whether any direct message with [peerPub] is stored. */
     @Query("SELECT COUNT(*) FROM chat_messages WHERE chatWithPeerPub = :peerPub")
