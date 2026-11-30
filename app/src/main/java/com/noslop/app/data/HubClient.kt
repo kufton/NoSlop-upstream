@@ -221,7 +221,10 @@ object HubClient {
      * The first route that answers at all gives the reply; null when none did.
      */
     suspend fun postUnsigned(repo: NoSlopRepository, path: String, body: ByteArray, scannedHost: String? = null): Reply? = withContext(Dispatchers.IO) {
-        val base = routes(repo, longTransfer = false)
+        // NOSLOP_SEC_F06_V1: the login may use the LAN route. The scanned host was already limited to the
+        // linked Hub (HubLogin.resolveQrLoginHost), and a LAN scan has always been answered over the LAN.
+        // The body is a signature over the browser's session id only.
+        val base = routes(repo, longTransfer = false, allowLan = true)
         val scanned = scannedHost?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { scannedRoute(it) }
             ?.takeIf { s -> base.none { it.baseUrl == s.baseUrl } }
         // The first connection to an onion after Tor (re)starts can take well over the usual 20 s, and someone is

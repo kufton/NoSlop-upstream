@@ -4271,6 +4271,10 @@ Tests: `HubLoginTest`.
 
 Tests: `HubLoginTest.onlyPublicOrEncryptedBulkTransfersMayUseTheCleartextLanRoute`.
 
+0.8.3 adds `HubClient.postUnsigned` for the QR login (`NOSLOP_HUB_QR_LOGIN_ROUTE_V1`). It may use the LAN
+route: the host it answers is already limited to the linked Hub (§25.10), and the body is only the
+signature over the browser's session id.
+
 ### 25.12 F-07: Ed25519 key parsing fails closed (`NOSLOP_SEC_F07_V1`)
 
 * **The collision path: fixed upstream.** On Tor's `550 Onion address collision` reply
