@@ -67,7 +67,7 @@ Shipped (ADR-013, `NOSLOP_CREATOR_CARD_V1`, schema v21):
    cards. Legacy links backed up and cleared by the migration (official node exempt).
 3. Senders emit cards next to the legacy announcement; relays and onward sharing re-wrap them, so a cached
    card outlives the hour-long envelope window.
-4. Docs: ADR-013 with open questions (a)-(f), WIRE_PROTOCOL_REFERENCE entry, TECHNICAL_REFERENCE §16.64.
+4. Docs: ADR-013 with open questions (a)-(f), WIRE_PROTOCOL_REFERENCE entry, TECHNICAL_REFERENCE §16.72.
 
 Not done (later sprints): bounded creator-to-creator sample exchange and persisted alternative bootstrap
 endpoints (plan Phase 2, items 3); mirror policies beyond `none`; retiring `ANNOUNCE_DISCOVERABLE`.

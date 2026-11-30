@@ -80,7 +80,7 @@ Append-only. Each ADR records a binding choice and *why*, so it isn't re-litigat
 - **Context:** Creator discovery rides on `ANNOUNCE_DISCOVERABLE`: colon-joined signed strings in four
   accepted forms, no record type or domain separation, a 30-minute freshness window, no revision, and
   relays that must keep the author's envelope. Older forms leave the fund (payment) link, avatar and bio
-  unsigned (TECHNICAL_REFERENCE §16.61). A cached announcement is useless after 30 minutes, so discovery
+  unsigned (TECHNICAL_REFERENCE §16.69). A cached announcement is useless after 30 minutes, so discovery
   cannot survive an outage (plan §3, §7), and a replay inside the window rolls profile fields back.
 - **Decision:** add a new packet type `CREATOR_CARD` whose payload is a self-contained, creator-signed
   record:
@@ -121,7 +121,7 @@ Append-only. Each ADR records a binding choice and *why*, so it isn't re-litigat
 - **Consequences:** discovery survives outages for up to the card lifetime; payment links are always
   creator-signed; rollback is refused. Cost: one extra packet per manual announcement and at most one per 6 hours from the heartbeat
   (or on change), and a `creator_cards` table (schema v21). Code: `mesh/CreatorCard.kt`,
-  `mesh/CreatorCardHandler.kt`; TECHNICAL_REFERENCE §16.64; WIRE_PROTOCOL_REFERENCE `CREATOR_CARD`.
+  `mesh/CreatorCardHandler.kt`; TECHNICAL_REFERENCE §16.72; WIRE_PROTOCOL_REFERENCE `CREATOR_CARD`.
 - **[OPEN] owner questions:** (a) card lifetime: 7 days chosen as conservative, needs a measured value;
   (b) `mirror_policy` values beyond `none` (public permission vs named mirrors, plan §12.1);
   (c) when to stop sending `ANNOUNCE_DISCOVERABLE` and refuse it entirely; (d) creator key rotation and

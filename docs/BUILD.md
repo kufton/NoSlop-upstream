@@ -43,7 +43,7 @@ only the *upload key*, and a separate keystore for it is recommended (§8.5).
 
 1.  **Clone the Repository**:
     ```bash
-    git clone https://github.com/gaborkukucska/NoSlop.git
+    git clone https://github.com/DeveLooped-INC/NoSlop.git
     cd NoSlop
     ```
 
@@ -171,30 +171,12 @@ This is the new Kotlin Multiplatform application currently under development in 
 
 ---
 
-## 6.1. GitHub Issue Submission (Optional)
+## 6.1. GitHub Issue Submission
 
-The app includes a built-in **File a Report** screen (accessible from Settings) that submits bug reports, feature requests, and questions directly to the GitHub repository via the REST API. This requires two optional keys in `local.properties`:
+The **File a Report** screen (Settings) needs no build-time keys. It posts the report (title and body: description, optional name, device information and recent error logs) to the NoSlop relay at `https://noslop.me/api/relay/github-issue`, which files the issue in `DeveLooped-INC/NoSlop`. If the relay can't be reached, the app opens GitHub's "New issue" page in the browser with the title and body filled in, so the report isn't lost.
 
-```properties
-# local.properties (never commit this file!)
-GITHUB_PAT=ghp_your_personal_access_token_here
-GITHUB_ASSIGNEE=gaborkukucska
-```
-
-| Property | Required | Description |
-|---|---|---|
-| `GITHUB_PAT` | **Yes** (for in-app submission) | A GitHub [Personal Access Token](https://github.com/settings/tokens) with **`repo`** scope. Without this, the Submit button is disabled and users see an "unavailable" message. |
-| `GITHUB_ASSIGNEE` | No | The GitHub username to auto-assign as the issue owner. If blank, issues are created without an assignee. |
-
-The app maps the user's "Issue Type" dropdown to standard GitHub labels:
-- **Bug** → `bug`
-- **Feature Request** → `enhancement`
-- **Question** → `question`
-
-> [!IMPORTANT]
-> These labels must already exist in your GitHub repository. If they don't, create them at:
-> `https://github.com/<owner>/<repo>/labels`
-> GitHub repositories created after 2020 include `bug` and `enhancement` by default, but `question` may need to be added manually.
+> [!NOTE]
+> Older versions of this guide asked for `GITHUB_PAT` and `GITHUB_ASSIGNEE` in `local.properties`. The app no longer reads them; remove them from your `local.properties` (a personal access token should never be built into an APK).
 
 ---
 
@@ -235,7 +217,7 @@ Here are the top 5 common build/runtime issues and how to resolve them:
 
 ### 8.1 Bump the version
 
-In `app/build.gradle.kts`, raise `versionCode` by one and set `versionName` (the current form is `0.8.2-alpha`; both flavours share these two values, and Play refuses a `versionCode` it has already seen, so never reuse one). Update the badge in `README.md` and the version in `docs/TECHNICAL_REFERENCE.md` (the header and §12).
+In `app/build.gradle.kts`, raise `versionCode` by one and set `versionName` (the current form is `0.8.3-alpha`; both flavours share these two values, and Play refuses a `versionCode` it has already seen, so never reuse one). Update the badge in `README.md` and the version in `docs/TECHNICAL_REFERENCE.md` (the header and §12).
 
 Then run the unit tests:
 
@@ -363,17 +345,19 @@ passed, and any failures and their stack traces.
 
 ### 8.3 Publish on GitHub
 
+Releases are published on the public repository, [DeveLooped-INC/NoSlop](https://github.com/DeveLooped-INC/NoSlop) (since 0.8.3-alpha; earlier releases were on `gaborkukucska/NoSlop`). The in-app updater reads that repository's latest release. Until v0.8.4-alpha, publish each release on `gaborkukucska/NoSlop` too: versions before 0.8.3-alpha check only there.
+
 Sign with the same keystore as every earlier release. Android refuses an update signed with another key, and so does the app's own certificate check.
 
 ```bash
-VERSION=0.8.2-alpha   # the versionName from app/build.gradle.kts
+VERSION=0.8.3-alpha   # the versionName from app/build.gradle.kts
 ./gradlew clean :app:assembleGithubRelease
 cp app/build/outputs/apk/github/release/NoSlop-github-release.apk NoSlop-$VERSION.apk
 sha256sum NoSlop-$VERSION.apk > NoSlop-$VERSION.apk.sha256
-gh release create v$VERSION NoSlop-$VERSION.apk NoSlop-$VERSION.apk.sha256 --title "NoSlop $VERSION" --notes-file release-notes.md
+gh release create v$VERSION NoSlop-$VERSION.apk NoSlop-$VERSION.apk.sha256 --repo DeveLooped-INC/NoSlop --title "NoSlop $VERSION" --notes-file release-notes.md
 ```
 
-* **Keep the version in the tag.** The app reads it from the tag (for example `v0.8.2-alpha`).
+* **Keep the version in the tag.** The app reads it from the tag (for example `v0.8.3-alpha`); the tag must match `versionName`.
 * **Don't mark it as a pre-release or a draft.** The app asks GitHub for `/releases/latest`, which skips both.
 * **Upload one `.apk`.** The app takes the first one it finds.
 * **Upload the `.sha256`.** Any name ending in `.sha256` works, and a file named after the APK wins. The app can also read a digest from the release notes. Without a checksum, it refuses the download.
