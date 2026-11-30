@@ -10,7 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  *  1. Adds `creator_cards`, the highest verified signed card per creator.
  *  2. From now on a payment (fund) link is shown only when it came from a verified card. Links already in
  *     `peers.fundMeLink` came from `ANNOUNCE_DISCOVERABLE`, whose older signature forms leave the link
- *     unsigned (TECHNICAL_REFERENCE §16.61), so they are cleared. Each is first copied to the app setting
+ *     unsigned (TECHNICAL_REFERENCE §16.69), so they are cleared. Each is first copied to the app setting
  *     `legacy_fund_link_<key>`, so nothing is lost and this can be undone. The official node's link is a
  *     constant in the app, not network data, and is left alone.
  */
